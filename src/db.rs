@@ -46,6 +46,17 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX exercise_results_session ON exercise_results(session_id);
     CREATE INDEX exercise_results_kind ON exercise_results(kind);
     "#,
+    // v2: per-user microphone calibration and a small key/value settings table.
+    r#"
+    ALTER TABLE users ADD COLUMN noise_floor_db REAL;
+    ALTER TABLE users ADD COLUMN gate_db REAL;
+    ALTER TABLE users ADD COLUMN calibrated_at TEXT;
+
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID;
+    "#,
 ];
 
 /// Latest schema version this build understands.
@@ -58,6 +69,12 @@ pub struct User {
     pub voice_type: Option<String>,
     pub notes: Option<String>,
     pub created_at: String,
+    /// Measured room/microphone noise floor in dBFS, if calibrated.
+    pub noise_floor_db: Option<f64>,
+    /// Loudness gate (dBFS) below which sound isn't treated as voice, if calibrated.
+    pub gate_db: Option<f64>,
+    /// When the calibration was taken (UTC ISO-8601).
+    pub calibrated_at: Option<String>,
 }
 
 /// Fields for creating or updating a user.
@@ -204,7 +221,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, voice_type, notes, created_at FROM users WHERE id = ?1",
+                "SELECT id, name, voice_type, notes, created_at, noise_floor_db, gate_db, calibrated_at FROM users WHERE id = ?1",
                 [id],
                 user_from_row,
             )
@@ -214,7 +231,7 @@ impl Db {
     /// All users, alphabetically.
     pub fn list_users(&self) -> Result<Vec<User>> {
         let mut st = self.conn.prepare(
-            "SELECT id, name, voice_type, notes, created_at FROM users ORDER BY name COLLATE NOCASE",
+            "SELECT id, name, voice_type, notes, created_at, noise_floor_db, gate_db, calibrated_at FROM users ORDER BY name COLLATE NOCASE",
         )?;
         let rows = st.query_map([], user_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -253,6 +270,144 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Save (or clear, with `None`) a user's microphone calibration.
+    /// Returns `false` if there is no such user.
+    pub fn set_calibration(&self, user_id: i64, cal: Option<(f64, f64)>) -> Result<bool> {
+        let n = match cal {
+            Some((noise_floor_db, gate_db)) => {
+                if !noise_floor_db.is_finite() || !gate_db.is_finite() {
+                    bail!("calibration values must be finite numbers");
+                }
+                self.conn.execute(
+                    "UPDATE users SET noise_floor_db = ?2, gate_db = ?3, \
+                     calibrated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+                    params![user_id, noise_floor_db, gate_db],
+                )?
+            }
+            None => self.conn.execute(
+                "UPDATE users SET noise_floor_db = NULL, gate_db = NULL, calibrated_at = NULL \
+                 WHERE id = ?1",
+                [user_id],
+            )?,
+        };
+        Ok(n == 1)
+    }
+
+    /// Read an app-wide setting.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Write (`Some`) or remove (`None`) an app-wide setting.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM settings WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    // ---- progress ----------------------------------------------------------
+
+    /// Local calendar days (as day numbers) on which the user finished at least
+    /// one exercise, oldest first, plus today's day number. Uses SQLite's
+    /// `localtime`, so "today" matches the singer's clock, not UTC.
+    pub fn practice_days(&self, user_id: i64) -> Result<(Vec<i64>, i64)> {
+        let today: i64 = self.conn.query_row(
+            "SELECT CAST(julianday(date('now', 'localtime')) AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT CAST(julianday(date(r.created_at, 'localtime')) AS INTEGER) AS d \
+             FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND r.completed = 1 ORDER BY d",
+        )?;
+        let days = st
+            .query_map([user_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((days, today))
+    }
+
+    /// Current and best streak of consecutive practice days.
+    pub fn streaks(&self, user_id: i64) -> Result<Streaks> {
+        let (days, today) = self.practice_days(user_id)?;
+        Ok(streaks_from_days(&days, today))
+    }
+
+    /// Number of completed exercises on each of the last `n` local days, oldest
+    /// first (the last entry is today).
+    pub fn activity(&self, user_id: i64, n: usize) -> Result<Vec<u32>> {
+        let (_, today) = self.practice_days(user_id)?;
+        let mut counts = vec![0u32; n];
+        let mut st = self.conn.prepare(
+            "SELECT CAST(julianday(date(r.created_at, 'localtime')) AS INTEGER) AS d, count(*) \
+             FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND r.completed = 1 GROUP BY d",
+        )?;
+        for row in st.query_map([user_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))
+        })? {
+            let (d, c) = row?;
+            let ago = today - d;
+            if (0..n as i64).contains(&ago) {
+                counts[n - 1 - ago as usize] = c;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Exercise kinds the user has completed today (local time).
+    pub fn completed_today(&self, user_id: i64) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT r.kind FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND r.completed = 1 \
+               AND date(r.created_at, 'localtime') = date('now', 'localtime')",
+        )?;
+        Ok(st
+            .query_map([user_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last `limit` overall scores (from `metrics.overall_score`) for one
+    /// exercise, oldest first: the data behind a sparkline.
+    pub fn score_history(&self, user_id: i64, kind: &str, limit: usize) -> Result<Vec<f64>> {
+        let mut st = self.conn.prepare(
+            "SELECT score FROM ( \
+               SELECT json_extract(r.metrics, '$.overall_score') AS score, r.created_at, r.id \
+               FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+               WHERE s.user_id = ?1 AND r.kind = ?2 \
+                 AND json_extract(r.metrics, '$.overall_score') IS NOT NULL \
+               ORDER BY r.created_at DESC, r.id DESC LIMIT ?3) \
+             ORDER BY created_at, id",
+        )?;
+        Ok(st
+            .query_map(params![user_id, kind, limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Lowest and highest *held* notes ever recorded by the pitch-range exercise.
+    pub fn range_bounds(&self, user_id: i64) -> Result<(Option<f64>, Option<f64>)> {
+        Ok(self.conn.query_row(
+            "SELECT min(r.lowest_hz), max(r.highest_hz) \
+             FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND r.kind = 'pitch_range'",
+            [user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     // ---- sessions --------------------------------------------------------
@@ -391,6 +546,37 @@ impl Db {
     }
 }
 
+/// Current and best run of consecutive practice days.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Streaks {
+    /// Consecutive days up to today (or yesterday: today isn't over yet).
+    pub current: u32,
+    /// The longest run ever.
+    pub best: u32,
+    /// Whether the user has already practised today.
+    pub done_today: bool,
+}
+
+/// Compute streaks from ascending, de-duplicated day numbers.
+pub fn streaks_from_days(days: &[i64], today: i64) -> Streaks {
+    let mut best = 0u32;
+    let mut run = 0u32;
+    let mut prev: Option<i64> = None;
+    for &d in days {
+        run = if prev == Some(d - 1) { run + 1 } else { 1 };
+        best = best.max(run);
+        prev = Some(d);
+    }
+    let done_today = days.last() == Some(&today);
+    let alive = matches!(days.last(), Some(&d) if d == today || d == today - 1);
+    // `run` is the length of the final run.
+    Streaks {
+        current: if alive { run } else { 0 },
+        best,
+        done_today,
+    }
+}
+
 /// Apply the not-yet-applied entries of `migrations` in order, each in its own
 /// transaction together with its `user_version` bump, so a failed migration
 /// leaves the database exactly as it was.
@@ -437,6 +623,9 @@ fn user_from_row(r: &Row<'_>) -> rusqlite::Result<User> {
         voice_type: r.get(2)?,
         notes: r.get(3)?,
         created_at: r.get(4)?,
+        noise_floor_db: r.get(5)?,
+        gate_db: r.get(6)?,
+        calibrated_at: r.get(7)?,
     })
 }
 
@@ -973,5 +1162,151 @@ mod tests {
         assert_eq!(b.list_users().unwrap().len(), 1);
         drop((a, b));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streak_math() {
+        assert_eq!(streaks_from_days(&[], 100), Streaks::default());
+        let s = streaks_from_days(&[98, 99, 100], 100);
+        assert_eq!((s.current, s.best, s.done_today), (3, 3, true));
+        // Not yet practised today: the streak is still alive until midnight.
+        let s = streaks_from_days(&[97, 98, 99], 100);
+        assert_eq!((s.current, s.best, s.done_today), (3, 3, false));
+        // A missed day breaks it.
+        let s = streaks_from_days(&[90, 91, 92, 93, 98], 100);
+        assert_eq!((s.current, s.best), (0, 4));
+        let s = streaks_from_days(&[90, 91, 92, 93, 99, 100], 100);
+        assert_eq!((s.current, s.best), (2, 4));
+        let s = streaks_from_days(&[100], 100);
+        assert_eq!((s.current, s.best), (1, 1));
+    }
+
+    fn result(kind: &str, score: f64, completed: bool) -> NewResult {
+        NewResult {
+            kind: kind.into(),
+            completed,
+            metrics: json!({"overall_score": score}),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn progress_queries() {
+        let db = db();
+        let a = alice(&db);
+        let other = db
+            .create_user(&UserInput {
+                name: "Zed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s = db.start_session(a.id).unwrap();
+        for (k, sc, done) in [
+            ("humming", 50.0, true),
+            ("humming", 60.0, true),
+            ("humming", 70.0, false),
+            ("breathing", 90.0, true),
+        ] {
+            db.record_result(s.id, &result(k, sc, done)).unwrap();
+        }
+        let so = db.start_session(other.id).unwrap();
+        db.record_result(so.id, &result("humming", 11.0, true))
+            .unwrap();
+
+        assert_eq!(
+            db.score_history(a.id, "humming", 10).unwrap(),
+            vec![50.0, 60.0, 70.0]
+        );
+        assert_eq!(
+            db.score_history(a.id, "humming", 2).unwrap(),
+            vec![60.0, 70.0],
+            "latest two, oldest first"
+        );
+        assert!(db.score_history(a.id, "nope", 5).unwrap().is_empty());
+        assert_eq!(
+            db.score_history(other.id, "humming", 5).unwrap(),
+            vec![11.0]
+        );
+
+        let mut today = db.completed_today(a.id).unwrap();
+        today.sort();
+        assert_eq!(today, ["breathing", "humming"]);
+        assert!(db.completed_today(9999).unwrap().is_empty());
+
+        let act = db.activity(a.id, 7).unwrap();
+        assert_eq!(act.len(), 7);
+        assert_eq!(act[6], 3, "three completed results today");
+        assert_eq!(act[..6], [0; 6]);
+
+        let st = db.streaks(a.id).unwrap();
+        assert_eq!((st.current, st.best, st.done_today), (1, 1, true));
+        assert_eq!(db.streaks(9999).unwrap(), Streaks::default());
+
+        assert_eq!(db.range_bounds(a.id).unwrap(), (None, None));
+        db.record_result(
+            s.id,
+            &NewResult {
+                kind: "pitch_range".into(),
+                lowest_hz: Some(110.0),
+                highest_hz: Some(660.0),
+                completed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.range_bounds(a.id).unwrap(), (Some(110.0), Some(660.0)));
+    }
+
+    #[test]
+    fn calibration_and_settings_round_trip() {
+        let db = db();
+        let a = alice(&db);
+        assert_eq!(
+            (a.noise_floor_db, a.gate_db, a.calibrated_at.clone()),
+            (None, None, None)
+        );
+        assert!(db.set_calibration(a.id, Some((-61.5, -50.0))).unwrap());
+        let u = db.get_user(a.id).unwrap().unwrap();
+        assert_eq!((u.noise_floor_db, u.gate_db), (Some(-61.5), Some(-50.0)));
+        assert!(u.calibrated_at.unwrap().ends_with('Z'));
+        // Editing the profile doesn't wipe the calibration.
+        db.update_user(
+            a.id,
+            &UserInput {
+                name: "Alice B".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.get_user(a.id).unwrap().unwrap().gate_db, Some(-50.0));
+        assert!(db.set_calibration(a.id, Some((f64::NAN, -50.0))).is_err());
+        assert!(db.set_calibration(a.id, None).unwrap());
+        assert_eq!(db.get_user(a.id).unwrap().unwrap().gate_db, None);
+        assert!(!db.set_calibration(9999, Some((-60.0, -50.0))).unwrap());
+
+        assert_eq!(db.get_setting("input_device").unwrap(), None);
+        db.set_setting("input_device", Some("USB Mic")).unwrap();
+        db.set_setting("input_device", Some("Built-in")).unwrap();
+        assert_eq!(
+            db.get_setting("input_device").unwrap().as_deref(),
+            Some("Built-in")
+        );
+        db.set_setting("input_device", None).unwrap();
+        assert_eq!(db.get_setting("input_device").unwrap(), None);
+    }
+
+    #[test]
+    fn v1_database_upgrades_to_v2_keeping_users() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('Legacy')", [])
+            .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        let u = db.list_users().unwrap().remove(0);
+        assert_eq!((u.name.as_str(), u.gate_db), ("Legacy", None));
+        db.set_calibration(u.id, Some((-60.0, -48.0))).unwrap();
+        assert_eq!(db.get_setting("x").unwrap(), None);
     }
 }

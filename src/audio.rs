@@ -22,7 +22,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig};
 
 use crate::ring::Ring;
-use crate::synth::{DemoVoice, SineOsc};
+use crate::synth::{DemoMode, DemoVoice, SineOsc};
 
 /// Seconds of unread input the queue can hold before the oldest is dropped.
 const MAX_QUEUED_SECS: usize = 3;
@@ -53,6 +53,8 @@ pub trait InputSource {
     fn set_demo_hz(&self, _hz: f32) {}
     /// Restart a synthetic source's swell so it lines up with an attempt (no-op for a mic).
     fn restart_demo(&self, _swell_secs: f32) {}
+    /// Choose what a synthetic source does and whether it is sounding right now (no-op for a mic).
+    fn demo_control(&self, _mode: DemoMode, _gate: bool) {}
     /// Whether this is the synthetic demo voice rather than a real device.
     fn is_demo(&self) -> bool {
         false
@@ -376,6 +378,8 @@ pub struct DemoInput {
     hz_bits: Arc<AtomicU32>,
     /// Requested swell length (f32 bits); `u32::MAX` means "no restart pending".
     restart_bits: Arc<AtomicU32>,
+    /// [`DemoMode`] (low bits) and the gate flag (bit 8), packed for one atomic.
+    control: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -388,11 +392,13 @@ impl DemoInput {
         let hz_bits = Arc::new(AtomicU32::new(hz.to_bits()));
         let restart_bits = Arc::new(AtomicU32::new(u32::MAX));
         let stop = Arc::new(AtomicBool::new(false));
-        let (q, bits, flag, restart) = (
+        let control = Arc::new(AtomicU32::new(DemoMode::Swell.to_u32() | 0x100));
+        let (q, bits, flag, restart, ctl) = (
             ring.clone(),
             hz_bits.clone(),
             stop.clone(),
             restart_bits.clone(),
+            control.clone(),
         );
         let thread = std::thread::Builder::new()
             .name("demo-voice".into())
@@ -402,6 +408,8 @@ impl DemoInput {
                 let mut produced: u64 = 0;
                 while !flag.load(Ordering::Relaxed) {
                     voice.set_hz(f32::from_bits(bits.load(Ordering::Relaxed)));
+                    let c = ctl.load(Ordering::Relaxed);
+                    voice.set_mode(DemoMode::from_u32(c & 0xFF), c & 0x100 != 0);
                     let r = restart.swap(u32::MAX, Ordering::Relaxed);
                     if r != u32::MAX {
                         voice.set_cycle(f32::from_bits(r), 2.0);
@@ -420,6 +428,7 @@ impl DemoInput {
             sample_rate,
             hz_bits,
             restart_bits,
+            control,
             stop,
             thread,
         }
@@ -454,6 +463,12 @@ impl InputSource for DemoInput {
     fn restart_demo(&self, swell_secs: f32) {
         self.restart_bits
             .store(swell_secs.to_bits(), Ordering::Relaxed);
+    }
+    fn demo_control(&self, mode: DemoMode, gate: bool) {
+        self.control.store(
+            mode.to_u32() | if gate { 0x100 } else { 0 },
+            Ordering::Relaxed,
+        );
     }
     fn is_demo(&self) -> bool {
         true

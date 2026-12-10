@@ -1,0 +1,280 @@
+//! A small FFT and the resonance heuristic built on it.
+//!
+//! **Resonance heuristic (uncalibrated).** Two cheap, well-known cues:
+//!
+//! * the *singer's-formant ratio*: energy in roughly 2–4 kHz relative to the
+//!   energy of the whole voice band (80 Hz – 8 kHz), in dB. A ringing, forward
+//!   tone has noticeably more of its energy up there than a dull or breathy one;
+//! * the *harmonic-to-noise ratio* (HNR) estimated from YIN's clarity: a clean,
+//!   well-supported tone is more periodic than a breathy one.
+//!
+//! [`resonance_score`] maps both onto 0–100. The constants are reasonable
+//! starting points, **not** validated against teacher ratings, which is why the
+//! UI calls it a "resonance estimate" and the roadmap lists calibration.
+
+use std::f32::consts::TAU;
+
+/// Lower edge of the singer's-formant band, Hz.
+pub const RING_LO_HZ: f32 = 2_000.0;
+/// Upper edge of the singer's-formant band, Hz.
+pub const RING_HI_HZ: f32 = 4_000.0;
+/// Voice band used as the denominator, Hz.
+pub const VOICE_BAND_HZ: (f32, f32) = (80.0, 8_000.0);
+
+/// Reusable radix-2 FFT with a Hann window.
+#[derive(Debug, Clone)]
+pub struct Spectrum {
+    n: usize,
+    window: Vec<f32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl Spectrum {
+    /// An FFT of `n` points; `n` is rounded up to a power of two (minimum 16).
+    pub fn new(n: usize) -> Self {
+        let n = n.max(16).next_power_of_two();
+        let window = (0..n)
+            .map(|i| 0.5 - 0.5 * (TAU * i as f32 / n as f32).cos())
+            .collect();
+        let cos = (0..n / 2)
+            .map(|k| (TAU * k as f32 / n as f32).cos())
+            .collect();
+        let sin = (0..n / 2)
+            .map(|k| -(TAU * k as f32 / n as f32).sin())
+            .collect();
+        Self {
+            n,
+            window,
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+            cos,
+            sin,
+        }
+    }
+
+    /// Transform length in samples.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Always false (the transform has at least 16 points).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Windowed power spectrum of the **last** `len()` samples (zero-padded at
+    /// the front if fewer are given). Fills `power[0..=n/2]`.
+    pub fn power(&mut self, samples: &[f32], power: &mut Vec<f32>) {
+        let take = samples.len().min(self.n);
+        let src = &samples[samples.len() - take..];
+        let pad = self.n - take;
+        for i in 0..self.n {
+            let v = if i < pad { 0.0 } else { src[i - pad] };
+            self.re[i] = if v.is_finite() {
+                v * self.window[i]
+            } else {
+                0.0
+            };
+            self.im[i] = 0.0;
+        }
+        self.fft_in_place();
+        power.clear();
+        power.extend((0..=self.n / 2).map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k]));
+    }
+
+    fn fft_in_place(&mut self) {
+        let n = self.n;
+        // Bit reversal.
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if j > i {
+                self.re.swap(i, j);
+                self.im.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let half = len / 2;
+            let step = n / len;
+            for start in (0..n).step_by(len) {
+                for k in 0..half {
+                    let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
+                    let (a, b) = (start + k, start + k + half);
+                    let tr = self.re[b] * wr - self.im[b] * wi;
+                    let ti = self.re[b] * wi + self.im[b] * wr;
+                    self.re[b] = self.re[a] - tr;
+                    self.im[b] = self.im[a] - ti;
+                    self.re[a] += tr;
+                    self.im[a] += ti;
+                }
+            }
+            len *= 2;
+        }
+    }
+
+    /// Singer's-formant ratio in dB for the last `len()` samples at `sample_rate`:
+    /// `10·log10(E[2–4 kHz] / E[80 Hz–8 kHz])`. `None` if the band is above Nyquist
+    /// or there's no energy.
+    pub fn ring_db(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        scratch: &mut Vec<f32>,
+    ) -> Option<f32> {
+        let nyq = sample_rate as f32 / 2.0;
+        if nyq <= RING_LO_HZ + 200.0 {
+            return None;
+        }
+        self.power(samples, scratch);
+        let bin =
+            |hz: f32| ((hz / sample_rate as f32 * self.n as f32).round() as usize).min(self.n / 2);
+        let sum = |lo: f32, hi: f32| -> f32 { scratch[bin(lo)..=bin(hi.min(nyq))].iter().sum() };
+        let ring = sum(RING_LO_HZ, RING_HI_HZ.min(nyq));
+        let total = sum(VOICE_BAND_HZ.0, VOICE_BAND_HZ.1);
+        if total <= 1e-12 || ring <= 0.0 {
+            return None;
+        }
+        Some(10.0 * (ring / total).log10())
+    }
+}
+
+/// Harmonic-to-noise ratio in dB from a YIN clarity (`1 − aperiodicity`), 0–30 dB.
+pub fn hnr_from_clarity(clarity: f32) -> f32 {
+    let c = clarity.clamp(0.0, 1.0);
+    let ap = (1.0 - c).max(1e-3);
+    (10.0 * (c / ap).log10()).clamp(0.0, 30.0)
+}
+
+/// Map ring ratio (dB) and HNR (dB) to a 0–100 resonance estimate.
+///
+/// * ring: −35 dB → 0, −8 dB → full marks (60 % weight);
+/// * HNR: 0 dB → 0, 25 dB → full marks (40 % weight).
+pub fn resonance_score(ring_db: f32, hnr_db: f32) -> f32 {
+    let ring = ((ring_db + 35.0) / 27.0).clamp(0.0, 1.0);
+    let hnr = (hnr_db / 25.0).clamp(0.0, 1.0);
+    100.0 * (0.6 * ring + 0.4 * hnr)
+}
+
+/// A frequency's bin index for a transform of `n` points (test helper / debugging).
+pub fn bin_of(hz: f32, sample_rate: u32, n: usize) -> usize {
+    (hz / sample_rate as f32 * n as f32).round() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(hz: f32, sr: u32, n: usize, amp: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| amp * (TAU * hz * i as f32 / sr as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn fft_finds_the_right_bin() {
+        let sr = 48_000;
+        let mut sp = Spectrum::new(2048);
+        let mut p = Vec::new();
+        for hz in [375.0f32, 1500.0, 6000.0] {
+            // chosen to land exactly on bins: k * sr / n
+            sp.power(&tone(hz, sr, 2048, 0.5), &mut p);
+            let peak = p
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(peak, bin_of(hz, sr, 2048), "{hz}");
+        }
+        assert_eq!(p.len(), 1025);
+        assert_eq!(sp.len(), 2048);
+    }
+
+    #[test]
+    fn parseval_holds_for_the_unwindowed_energy_scale() {
+        // Energy in the spectrum is proportional to energy in the time signal.
+        let sr = 48_000;
+        let mut sp = Spectrum::new(1024);
+        let mut p = Vec::new();
+        sp.power(&tone(1000.0, sr, 1024, 1.0), &mut p);
+        let e1: f32 = p.iter().sum();
+        sp.power(&tone(1000.0, sr, 1024, 0.5), &mut p);
+        let e2: f32 = p.iter().sum();
+        assert!((e1 / e2 - 4.0).abs() < 0.01, "{}", e1 / e2);
+    }
+
+    #[test]
+    fn rounds_up_to_power_of_two_and_pads_short_input() {
+        let mut sp = Spectrum::new(1000);
+        assert_eq!(sp.len(), 1024);
+        let mut p = Vec::new();
+        sp.power(&tone(1000.0, 48_000, 100, 0.5), &mut p); // shorter than n: zero-padded
+        assert_eq!(p.len(), 513);
+        assert!(p.iter().all(|v| v.is_finite()));
+        sp.power(&[], &mut p);
+        assert!(p.iter().all(|v| *v == 0.0));
+        assert!(Spectrum::new(0).len() >= 16);
+    }
+
+    #[test]
+    fn non_finite_samples_are_ignored() {
+        let mut sp = Spectrum::new(256);
+        let mut x = tone(500.0, 48_000, 256, 0.5);
+        x[10] = f32::NAN;
+        x[20] = f32::INFINITY;
+        let mut p = Vec::new();
+        sp.power(&x, &mut p);
+        assert!(p.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn ring_ratio_tracks_energy_in_the_formant_band() {
+        let sr = 48_000;
+        let mut sp = Spectrum::new(4096);
+        let mut scratch = Vec::new();
+        // Equal-amplitude 440 Hz and 3 kHz: about half the energy is in the band.
+        let both: Vec<f32> = tone(440.0, sr, 4096, 0.4)
+            .iter()
+            .zip(tone(3000.0, sr, 4096, 0.4))
+            .map(|(a, b)| a + b)
+            .collect();
+        let r = sp.ring_db(&both, sr, &mut scratch).unwrap();
+        assert!((r + 3.0).abs() < 0.5, "{r}");
+        // A dull tone has far less.
+        let dull = sp
+            .ring_db(&tone(220.0, sr, 4096, 0.4), sr, &mut scratch)
+            .unwrap();
+        assert!(dull < -30.0, "{dull}");
+        // A ringing one (all energy in the band) approaches 0 dB.
+        let ringing = sp
+            .ring_db(&tone(3000.0, sr, 4096, 0.4), sr, &mut scratch)
+            .unwrap();
+        assert!(ringing > -1.0, "{ringing}");
+        // Silence, and rates too low to contain the band, give None.
+        assert!(sp.ring_db(&vec![0.0; 4096], sr, &mut scratch).is_none());
+        assert!(
+            sp.ring_db(&tone(220.0, 4000, 4096, 0.4), 4000, &mut scratch)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hnr_and_score_mappings() {
+        assert_eq!(hnr_from_clarity(0.0), 0.0);
+        assert!((hnr_from_clarity(0.5) - 0.0).abs() < 1e-4);
+        assert!(hnr_from_clarity(0.99) > 19.0);
+        assert_eq!(hnr_from_clarity(1.0), 30.0);
+        assert_eq!(hnr_from_clarity(f32::NAN.max(2.0)), 30.0);
+        assert_eq!(resonance_score(-60.0, 0.0), 0.0);
+        assert_eq!(resonance_score(0.0, 40.0), 100.0);
+        let mid = resonance_score(-21.5, 12.5);
+        assert!((mid - 50.0).abs() < 1e-3, "{mid}");
+        // Monotonic in both inputs.
+        assert!(resonance_score(-20.0, 10.0) > resonance_score(-25.0, 10.0));
+        assert!(resonance_score(-20.0, 15.0) > resonance_score(-20.0, 10.0));
+    }
+}

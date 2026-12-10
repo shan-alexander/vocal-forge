@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::notes::{cents_between, hz_to_midi, midi_to_hz};
 use crate::pitch::{Yin, rms, to_dbfs};
+use crate::spectrum::{Spectrum, hnr_from_clarity, resonance_score};
 
 /// One analysis frame (one hop of audio).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,6 +17,41 @@ pub struct Frame {
     pub clarity: f32,
     /// Loudness of the hop in dBFS.
     pub db: f32,
+    /// Singer's-formant ratio (2–4 kHz vs the voice band) in dB, when voiced.
+    pub ring_db: Option<f32>,
+    /// Harmonic-to-noise ratio in dB (from YIN clarity), when voiced.
+    pub hnr_db: Option<f32>,
+}
+
+impl Frame {
+    /// A voiced frame with no spectral data (handy in tests and simulations).
+    pub fn voiced(t: f32, hz: f32, db: f32) -> Self {
+        Self {
+            t,
+            hz: Some(hz),
+            clarity: 1.0,
+            db,
+            ring_db: None,
+            hnr_db: None,
+        }
+    }
+
+    /// A frame with no detected pitch.
+    pub fn unvoiced(t: f32, db: f32) -> Self {
+        Self {
+            t,
+            hz: None,
+            clarity: 0.0,
+            db,
+            ring_db: None,
+            hnr_db: None,
+        }
+    }
+
+    /// Resonance estimate (0–100) for this frame, if it has spectral data.
+    pub fn resonance(&self) -> Option<f32> {
+        Some(resonance_score(self.ring_db?, self.hnr_db?))
+    }
 }
 
 /// Highest rate the pitch detector itself runs at; faster input is decimated so
@@ -38,6 +74,10 @@ pub struct Tracker {
     window: Vec<f32>,
     pending: Vec<f32>,
     consumed: u64,
+    /// Most recent raw (undecimated) samples for the spectral analysis.
+    raw: Vec<f32>,
+    spectrum: Spectrum,
+    power: Vec<f32>,
 }
 
 impl Tracker {
@@ -57,6 +97,9 @@ impl Tracker {
             decimate,
             hop,
             consumed: 0,
+            raw: Vec::new(),
+            spectrum: Spectrum::new(if sr > 50_000 { 4096 } else { 2048 }),
+            power: Vec::new(),
         }
     }
 
@@ -85,6 +128,7 @@ impl Tracker {
             self.pending.drain(..drop);
             self.consumed += drop as u64;
             self.window.clear();
+            self.raw.clear();
         }
         let mut out = Vec::new();
         let frame_len = self.yin.frame_len();
@@ -93,6 +137,12 @@ impl Tracker {
             let chunk = &self.pending[start..start + self.hop];
             start += self.hop;
             self.consumed += self.hop as u64;
+            self.raw.extend_from_slice(chunk);
+            let keep = self.spectrum.len();
+            if self.raw.len() > keep {
+                let excess = self.raw.len() - keep;
+                self.raw.drain(..excess);
+            }
             if self.decimate == 1 {
                 self.window.extend_from_slice(chunk);
             } else {
@@ -112,11 +162,17 @@ impl Tracker {
             } else {
                 None
             };
+            let ring_db = est.and_then(|_| {
+                self.spectrum
+                    .ring_db(&self.raw, self.input_rate, &mut self.power)
+            });
             out.push(Frame {
                 t: (self.consumed as f64 / self.input_rate as f64) as f32,
                 hz: est.map(|e| e.hz),
                 clarity: est.map_or(0.0, |e| e.clarity),
                 db,
+                ring_db,
+                hnr_db: est.map(|e| hnr_from_clarity(e.clarity)),
             });
         }
         self.pending.drain(..start);
@@ -438,6 +494,8 @@ mod tests {
             hz,
             clarity: 1.0,
             db: -20.0,
+            ring_db: None,
+            hnr_db: None,
         }
     }
 
@@ -535,11 +593,12 @@ mod tests {
     fn a_glitch_frame_does_not_ruin_scores() {
         let target = midi_to_hz(57.0);
         let mut frames: Vec<Frame> = (0..300)
-            .map(|i| Frame {
-                t: i as f32 * 0.0107,
-                hz: Some(target * 2f32.powf(((i as f32 * 0.4).sin() * 8.0) / 1200.0)),
-                clarity: 1.0,
-                db: -40.0 + i as f32 * 0.08,
+            .map(|i| {
+                Frame::voiced(
+                    i as f32 * 0.0107,
+                    target * 2f32.powf(((i as f32 * 0.4).sin() * 8.0) / 1200.0),
+                    -40.0 + i as f32 * 0.08,
+                )
             })
             .collect();
         let clean = analyze_crescendo(&frames, target, 3.0).unwrap();
