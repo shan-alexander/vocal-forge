@@ -1,0 +1,31 @@
+[package]
+name = "vocal-forge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Desktop voice-training prototype: live pitch tracking, reference tones and local progress history."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shan-alexander/vocal-forge"
+readme = "README.md"
+keywords = ["voice", "singing", "pitch", "egui", "audio"]
+categories = ["multimedia::audio"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# egui and the YIN detector are slow without optimisation; keep debug builds usable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

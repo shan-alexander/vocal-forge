@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+# Local databases (the app stores its DB in the OS data dir, but never commit one)
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-journal
+*.db-wal
+*.db-shm
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

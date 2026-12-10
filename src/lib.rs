@@ -1,0 +1,16 @@
+//! Vocal Forge: a desktop voice-training prototype.
+//!
+//! The library holds everything that can be tested without a window or a
+//! sound card: pitch detection ([`pitch`]), note naming ([`notes`]),
+//! frame tracking and exercise scoring ([`analysis`]), tone/voice generators
+//! ([`synth`]) and the SQLite layer ([`db`]). The egui app and cpal audio I/O
+//! live in [`app`] and [`audio`].
+
+pub mod analysis;
+pub mod app;
+pub mod audio;
+pub mod db;
+pub mod exercises;
+pub mod notes;
+pub mod pitch;
+pub mod synth;
