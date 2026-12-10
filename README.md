@@ -10,66 +10,85 @@ no accounts and no network access.
 
 ## Status
 
-**Prototype.** Two of the five exercises work end to end: the *sustained vowel
-crescendo* and *pitch range exploration*. The other three are placeholders.
-Pitch detection and the scoring formulas work on synthetic test signals, but
-they have not been tuned with real singers or real microphones yet.
+**Working prototype.** All six exercises (breathing, humming, lip trill,
+crescendo, pitch range and a pitch-matching game) are playable end to end, with
+scoring and per-singer history. Pitch detection and the scoring formulas are
+unit-tested on synthetic signals, but they have **not been tuned with real
+singers or real microphones yet**, so treat the scores as a guide.
+
+The long-term plan is in [`docs/VISION.md`](docs/VISION.md).
 
 ## Features
 
-**Exercise menu.** There are five exercises:
+**Home.** A greeting, a *today's warm-up* checklist (breathing, humming, lip
+trill, crescendo), your practice streak with a weekly activity chart, a card per
+exercise with a score sparkline and your best score, and a piano strip showing
+your measured vocal range.
 
-| Exercise | State | What it does or plans to do |
+**Who's practising?** With two or more profiles the app asks who is singing at
+launch (with no profile it offers a short set-up). Switching singer is also in
+the top bar. Results, streaks, history and microphone calibration are all per
+singer.
+
+| Exercise | What you do | What is scored (0–100) |
 |---|---|---|
-| Diaphragmatic breathing | Coming soon | Timed inhale, hold and long hissed exhale |
-| Humming / buzz (mask resonance) | Coming soon | Hum on a target note; planned resonance score |
-| Lip trills with pitch slides | Coming soon | Follow a glide curve on the pitch trace |
-| **Sustained vowel crescendo** | **Ready** | Hold one vowel on a target note and swell from soft to loud without the pitch drifting |
-| **Pitch range exploration** | **Ready** | Find your lowest and highest comfortable held notes |
+| Diaphragmatic breathing | Follow a pacer orb: inhale, hold, then a long hissed "sss" | Duration of the hiss against the plan, and loudness steadiness, per breath |
+| Humming / buzz | Hold a hummed target note; a live *buzz meter* shows a resonance estimate | Pitch stability, time on target, steady loudness. Resonance is reported separately |
+| Lip trills with pitch slides | Follow a moving target (fifth up and back, octave siren, ...) | Tracking error against the glide, coverage, smoothness (breaks and cracks) |
+| Sustained vowel crescendo | Hold one vowel on a target note, swell soft to loud | Pitch stability, time on target, size and smoothness of the loudness ramp |
+| Pitch match (ear training) | Hear a note, sing it back; lock on and hold it for half a second | Per round: speed to lock and accuracy of the locked stretch; overall is the mean |
+| Pitch range | Slide to your lowest and highest comfortable notes | Lowest and highest *held* notes (about 0.35 s within half a semitone) and the span |
 
-The two coming-soon exercises that use pitch (humming and lip trills) already
-offer free practice with the live pitch tracker and the reference tone.
+Lip trill, humming and pitch match forgive singing the right note in a different
+octave. Every result is saved to the active singer's history; scores are stored
+in `metrics.overall_score`.
 
-**Sustained vowel crescendo.**
-- Choose a target note. The default comes from the profile's voice type.
-- Play a generated sine-wave reference tone, with a volume control.
-- Live readout of the fundamental frequency in Hz, the nearest note name and
-  the cents offset, plus the cents offset from the target.
-- A scrolling 8-second pitch trace with ±25 and ±50 cent target bands.
-- An RMS loudness meter in dBFS, and a loudness-over-time graph for the attempt.
-- When you stop, or when the set time (4–15 s) runs out, you get three scores
-  from 0 to 100:
-  - **Pitch stability:** 100 − 2 × (the standard deviation of the pitch, in cents).
-  - **Held the target:** the percentage of voiced time within ±50 cents of the target.
-  - **Loudness ramp:** 60% for how much louder you got (full credit at a 12 dB rise
-    from the first fifth to the last fifth of the attempt), and 40% for how
-    steady the rise was (the squared correlation of dB with time).
-  - **Overall:** the mean of the three. An attempt counts as completed if voice
-    was detected for at least 60% of the planned time (minimum 2 s).
-- The result is saved to the active profile.
+**The pitch scope.** A scrolling, glowing pitch trail with a target band, a
+guide curve for glides, an animated orb at the present moment, a loudness meter
+with your gate marked, and a confetti burst for a great score or a locked-on note.
 
-**Pitch range exploration.**
-- Uses the same live tracker and a trace that spans a wide range.
-- A note only counts toward your range if you hold it for about 0.35 s within
-  ±0.5 semitone. That way glitches and octave jumps don't inflate the range.
-- Saves the lowest and highest notes held, and the span in semitones.
+**Resonance heuristic.** For voiced frames the app takes an FFT and compares the
+energy in 2–4 kHz (the "singer's formant" region) with the voice band, and
+combines that with a harmonic-to-noise estimate from the pitch detector's
+clarity. It is a rough, **uncalibrated** guide and is labelled that way.
 
-**No microphone?** If no input device is found, the app stays open. It shows a
-clear "Microphone unavailable" message and offers **Retry** and **Use demo
-input**. The demo input is a built-in synthetic voice: a harmonic tone with
-vibrato and a soft-to-loud swell, which restarts when you start an attempt.
-If a device opens but stays silent, a "No sound? Use the demo voice instead"
-link is available.
+**Microphone calibration.** *Settings → Calibrate for your room* measures about
+three seconds of quiet and sets a loudness gate: `clamp(95th percentile + 8 dB,
+-70, -25)`. Sound under the gate is not treated as your voice. It is saved per
+singer (or for the session when no singer is selected).
 
-**Profiles and history.** You can create, view, edit and delete singer profiles.
-Each profile has a name, an optional voice type and optional notes. Deleting a
-profile also deletes its sessions and results. The app starts a practice session
-when you select a profile and ends it when you switch profiles or close the app.
-The **History** screen shows, for the active profile:
-- the best lowest and highest notes
-- the best resonance score (empty until resonance scoring exists)
-- attempts and completions per exercise
-- the 50 most recent results
+**Devices and errors.** Choose the input and output device in Settings (saved).
+Opening devices never blocks the window; a missing or failing microphone shows
+a clear message with **Retry** and **Use the demo voice**, and a saved device
+that has disappeared falls back to the system default. Audio errors never panic.
+
+**Demo voice.** A built-in synthetic voice (harmonics, vibrato, a little breath
+noise and a 3 kHz formant, plus steady and hiss modes) stands in for a singer
+when there is no microphone. In each exercise it behaves like someone doing it,
+which makes the app testable and demo-able without a person.
+
+**History.** Per singer: totals, streaks, a sparkline and best score per
+exercise, the range map and the 40 most recent results. Timestamps are shown in
+UTC.
+
+### Screenshots
+
+`vocal-forge-notes/` (next to the repo in the author's workspace) holds
+screenshots made by the tour below. Regenerate them with:
+
+```sh
+xvfb-run -a -s "-screen 0 1280x1200x24" cargo run -- --tour ./vocal-forge-notes
+```
+
+### Command line
+
+```
+vocal-forge [--demo] [--tour DIR]
+```
+
+`--demo` starts with the synthetic voice. `--tour DIR` runs a scripted walk
+through every screen with the demo voice and a temporary database, saving
+screenshots into `DIR`, then exits.
 
 ## Stack
 
@@ -80,6 +99,8 @@ The **History** screen shows, for the active profile:
 | Pitch detection | Own pure-Rust **YIN** implementation (`src/pitch.rs`); no C bindings |
 | Persistence | SQLite through [`rusqlite`](https://github.com/rusqlite/rusqlite) 0.43 with the `bundled` feature (no system SQLite needed) |
 | Data directory | [`directories`](https://docs.rs/directories) 6 |
+| Spectrum | Own radix-2 FFT (`src/spectrum.rs`) |
+| Screenshots | [`png`](https://docs.rs/png) writes the tour's screenshots |
 
 **Pitch method.** YIN (de Cheveigné & Kawahara, 2002) works like this:
 1. Compute the squared-difference function.
@@ -168,15 +189,18 @@ If the database can't be opened, the app falls back to a temporary in-memory
 database and says so in the status bar. The status bar always shows where the
 data is stored.
 
-### Schema (version 1)
+### Schema (version 2)
 
 ```sql
 CREATE TABLE users (
-    id          INTEGER PRIMARY KEY,
-    name        TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(name)) > 0),
-    voice_type  TEXT,
-    notes       TEXT,
-    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(name)) > 0),
+    voice_type     TEXT,
+    notes          TEXT,
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    noise_floor_db REAL,   -- v2: measured room noise, dBFS
+    gate_db        REAL,   -- v2: loudness gate derived from it, dBFS
+    calibrated_at  TEXT    -- v2: when it was measured (UTC)
 );
 
 CREATE TABLE sessions (
@@ -189,116 +213,79 @@ CREATE TABLE sessions (
 CREATE TABLE exercise_results (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    kind            TEXT NOT NULL,          -- 'crescendo', 'pitch_range', 'humming', ...
+    kind            TEXT NOT NULL,   -- breathing, humming, lip_trill, crescendo, pitch_match, pitch_range
     lowest_hz       REAL,
     highest_hz      REAL,
-    resonance_score REAL,
+    resonance_score REAL,            -- humming only
     completed       INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
     metrics         TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metrics)),
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE settings (            -- v2: app-wide key/value
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
 ```
 
+- Migration 2 only adds columns and a table, so version-1 databases upgrade in
+  place and keep their data. Each migration runs in a transaction.
 - Foreign keys are turned on for every connection (`PRAGMA foreign_keys = ON`),
   and the app checks that they are on.
 - Schema changes are ordered migrations tracked in `PRAGMA user_version`.
-  The app refuses to open a database written by a newer version.
-- Timestamps are UTC ISO-8601 strings.
-- `metrics` holds exercise-specific details as JSON. For the crescendo, that is
-  the full score breakdown, the target note and whether the demo voice was
-  used. New exercises can add their own fields without changing the schema.
+  The app refuses to open a database written by a newer version, or one with a
+  nonsensical version.
+- Timestamps are UTC ISO-8601 strings; "today" and streaks use the singer's
+  local time (`localtime`).
+- `metrics` holds exercise-specific details as JSON, always including
+  `overall_score` for scored exercises. Sparklines, bests and streaks are
+  computed from it with `json_extract`.
+- Settings keys in use: `input_device`, `output_device`, `tone_volume`.
 
 ## Project layout
 
 ```
 src/
-├── main.rs        entry point
-├── lib.rs         library root
-├── app.rs         egui screens: menu, exercises, profiles, history
-├── audio.rs       cpal microphone input, demo input, reference-tone output
-├── pitch.rs       YIN pitch detector, RMS / dBFS
-├── notes.rs       Hz ↔ MIDI, note names, cents
-├── analysis.rs    streaming tracker, crescendo scoring, pitch-range tracker
-├── synth.rs       reference sine and synthetic demo voice
-├── exercises.rs   exercise catalogue
-└── db.rs          SQLite schema, migrations, user CRUD, sessions, results
+├── main.rs          entry point
+├── lib.rs           library root
+├── app.rs           app state, audio pump, exercise state machines, CLI
+├── views.rs         welcome, home, profiles, history, settings screens
+├── ui_exercises.rs  one screen per exercise
+├── scope.rs         the pitch scope and level meter widgets
+├── theme.rs         palette, typography, charts, icons, confetti
+├── tour.rs          scripted demo-voice tour that saves screenshots
+├── audio.rs         cpal input/output on their own threads, demo input
+├── ring.rs          lock-free sample queue between the audio thread and the UI
+├── pitch.rs         YIN pitch detector, RMS / dBFS
+├── spectrum.rs      FFT, singer's-formant ratio, HNR, resonance estimate
+├── notes.rs         Hz <-> MIDI, note names, cents
+├── analysis.rs      streaming tracker, crescendo scoring, pitch-range tracker
+├── scoring.rs       breathing, humming, lip-trill, pitch-match and calibration scoring
+├── synth.rs         reference sine and synthetic demo voice
+├── exercises.rs     exercise catalogue, daily plan, match-target picker
+└── db.rs            SQLite schema, migrations, users, sessions, results, progress queries
+docs/VISION.md       roadmap from prototype to a world-class trainer
 ```
 
 ## Next steps
 
-### Remaining exercises
-- **Diaphragmatic breathing.**
-  - Add a visual pacer for inhale 4 · hold 4 · exhale 8, with adjustable ratios.
-  - Time the hissed "sss" exhale from the mic level and score how steady it is.
-  - Log the longest steady exhale.
-- **Humming / buzz.**
-  - Hum on a target note with the reference tone.
-  - Add a resonance score (see below).
-  - Log the best resonance score per session.
-- **Lip trills with pitch slides.**
-  - Draw a target glide curve on the pitch trace, for example a fifth up and back.
-  - Score how closely and smoothly the slide follows the curve.
-  - Log the lowest and highest notes reached.
+The prioritised roadmap, with reasoning, is in [`docs/VISION.md`](docs/VISION.md).
+The nearest items:
 
-### Resonance scoring heuristic
-The goal is to estimate how much "ring" or singer's-formant energy a hum or
-vowel has. A suggested approach:
-1. **Singer's-formant ratio.** Take an FFT of voiced frames (about 2048–4096
-   samples, Hann window). Compare the energy in roughly 2–4 kHz (2.3–3.8 kHz is
-   often cited for the singer's formant) with the total energy, and express it
-   in dB: `10·log10(E_2-4k / E_total)`.
-2. **Harmonic-to-noise ratio (HNR).** Estimate it from the autocorrelation peak
-   at the pitch period (`r = acf(T0) / (acf(0) − acf(T0))`), or from YIN's
-   clarity. A clean, resonant tone has a high HNR, while breathy tone is lower.
-3. **Combine** the two into a 0–1 or 0–100 score and store it in
-   `exercise_results.resonance_score`.
-4. **Calibrate.**
-   - Normalise per user and per device, because mic frequency response and
-     distance change the spectrum a lot. One option is to record a baseline
-     "normal speaking voice" or "straight tone" sample and report the change
-     from it.
-   - Compare scores with a teacher's ratings on a few recordings, and fit the
-     weights.
-   - Consider a narrow-band (third-octave) measure so the result doesn't
-     depend on the FFT size.
-   - Save the calibration in a future `settings` or per-user column.
-
-### Multi-user switching
-- The profile picker in the top bar already switches profiles, and on startup
-  the app reselects the last active profile.
-- Next:
-  - A "who is practising?" screen at launch when there is more than one profile.
-  - Optionally, per-profile preferences: target note, reference-tone volume,
-    calibration.
-  - Avatar or colour per profile.
-  - Remember the last exercise.
-
-### Microphone and level calibration
-- Show input-device selection.
-- Add a noise-floor measurement ("stay quiet for 2 s") to set the silence
-  threshold automatically.
-- Add an input-gain hint so the level meter sits in a healthy range.
-- Detect clipping.
-- Save calibration per device.
-
-### Latency
-- Use smaller audio buffers where the backend allows.
-- Measure and show input-to-display latency.
-- Move pitch analysis off the UI thread if frame rates grow.
-- Timestamp frames so the trace stays aligned.
-
-### Export and backup
-- Export history to CSV or JSON.
-- Back up or restore the SQLite file.
-- Show charts of progress over time, such as range growth and crescendo scores
-  per week.
-
-### Other ideas
-- Waveform view alongside the pitch trace.
-- A4 tuning setting (e.g. 442 Hz).
-- Flat note names (B♭) as an alternative to sharps.
-- Guided warm-up routines that chain several exercises.
-- Package the app for each OS, with icons and installers.
+- **Tune with real voices.** Record a few singers and teachers, compare the
+  scores with human ratings, and adjust the formulas and thresholds. The
+  resonance estimate in particular needs per-user, per-microphone calibration.
+- **Guided curricula.** Turn the daily warm-up into levelled plans that adapt to
+  your scores, with rest days and goals.
+- **Recording and playback.** Save a take and compare it with an earlier one.
+- **Richer ear training.** Intervals, short melodies and call-and-response, built
+  on the pitch-match game.
+- **Progress analytics.** Range growth and score trends over weeks; export to
+  CSV/JSON and back up the database.
+- **Latency and robustness.** Measure input-to-display latency, and test more
+  devices and sample rates.
+- **Polish.** A4 tuning setting, flat note names, accessibility (keyboard use and
+  a colour-blind-safe palette), and installers for each OS.
 
 ## License
 
