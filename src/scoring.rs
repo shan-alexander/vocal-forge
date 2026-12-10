@@ -78,8 +78,11 @@ impl Default for BreathingPlan {
 /// Which part of a cycle the pacer is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BreathPhase {
+    /// Breathing in.
     Inhale,
+    /// Holding the breath.
     Hold,
+    /// The long hissed exhale.
     Exhale,
 }
 
@@ -591,7 +594,7 @@ pub struct RoundOutcome {
     pub hit: bool,
     /// Seconds from the start of singing until the note was locked, if hit.
     pub time_to_hit: Option<f32>,
-    /// Mean |error| over voiced frames in the round, cents.
+    /// Mean |error| over the stretch that locked on (or the last in-tune stretch), cents.
     pub mean_abs_cents: f32,
 }
 
@@ -626,9 +629,10 @@ impl MatchTracker {
         if self.fold_octaves {
             c = fold_octave(c);
         }
-        self.err_sum += c.abs();
-        self.err_n += 1;
         if c.abs() <= self.tolerance_cents {
+            // Accuracy is judged on the stretch that locked on, not on the approach.
+            self.err_sum += c.abs();
+            self.err_n += 1;
             let rs = *self.run_start.get_or_insert(f.t);
             let held = f.t - rs;
             if held >= self.hold_secs {
@@ -638,6 +642,8 @@ impl MatchTracker {
             MatchStatus::Holding((held / self.hold_secs).clamp(0.0, 1.0))
         } else {
             self.run_start = None;
+            self.err_sum = 0.0;
+            self.err_n = 0;
             MatchStatus::Searching
         }
     }
@@ -1157,5 +1163,21 @@ mod tests {
         let silent = frames_from(3.0, |_| Some((0.0, -100.0)));
         assert_eq!(calibrate_noise(&silent).unwrap().gate_db, -70.0);
         assert!(calibrate_noise(&quiet[..5]).is_none());
+    }
+
+    #[test]
+    fn match_accuracy_ignores_the_slide_in() {
+        let mut t = MatchTracker::new(220.0, 35.0, 0.3, false);
+        // Approach from a fourth below, then settle exactly on the note.
+        for i in 0..40 {
+            t.push(&Frame::voiced(i as f32 * 0.01, 165.0, -20.0));
+        }
+        for i in 40..90 {
+            t.push(&Frame::voiced(i as f32 * 0.01, 220.0, -20.0));
+        }
+        let o = t.outcome();
+        assert!(o.hit);
+        assert!(o.mean_abs_cents < 1.0, "{}", o.mean_abs_cents);
+        assert!(round_points(&o) > 85.0, "{}", round_points(&o));
     }
 }

@@ -15,6 +15,7 @@ impl SineOsc {
     /// Gain change per sample: a ~10 ms fade at 48 kHz.
     const GAIN_STEP: f32 = 1.0 / 480.0;
 
+    /// A sine oscillator at `sample_rate`.
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate as f32,
@@ -164,7 +165,7 @@ impl DemoVoice {
                 let pos = (self.n as f64 / self.sample_rate as f64 % cycle as f64) as f32;
                 self.n += 1;
                 if pos >= self.swell_secs {
-                    return 0.0;
+                    return 0.0004 * self.white();
                 }
                 // Exponential swell: ~-34 dB to ~-8 dB (a clear, steady ramp in dB).
                 let amp = 0.02 * 20f32.powf(pos / self.swell_secs);
@@ -181,7 +182,8 @@ impl DemoVoice {
                 let pos = (self.n as f64 / self.sample_rate as f64) as f32;
                 self.n += 1;
                 if self.gain <= 0.0 {
-                    return 0.0;
+                    // Room tone (about -70 dBFS), so calibration has something to measure.
+                    return 0.0004 * self.white();
                 }
                 if self.mode == DemoMode::Steady {
                     self.voice(0.06 * self.gain, pos, dt)
@@ -221,7 +223,7 @@ mod tests {
             let mut v = DemoVoice::new(48_000, 200.0);
             v.set_mode(mode, false);
             assert!(
-                (0..4800).all(|_| v.next_sample() == 0.0),
+                (0..4800).all(|_| v.next_sample().abs() <= 0.0004),
                 "{mode:?} silent while gated off"
             );
             v.set_mode(mode, true);
@@ -231,7 +233,10 @@ mod tests {
             assert!(on.iter().all(|s| s.is_finite() && s.abs() < 1.0));
             v.set_mode(mode, false);
             let tail: Vec<f32> = (0..4800).map(|_| v.next_sample()).collect();
-            assert!(tail[3000..].iter().all(|s| *s == 0.0), "{mode:?} faded out");
+            assert!(
+                tail[3000..].iter().all(|s| s.abs() <= 0.0004),
+                "{mode:?} faded out"
+            );
         }
     }
 
@@ -250,6 +255,6 @@ mod tests {
         let swell: Vec<f32> = (0..1000).map(|_| v.next_sample()).collect();
         let rest: Vec<f32> = (0..1000).map(|_| v.next_sample()).collect();
         assert!(swell.iter().any(|s| s.abs() > 0.05));
-        assert!(rest.iter().all(|s| *s == 0.0));
+        assert!(rest.iter().all(|s| s.abs() <= 0.0004), "only room tone");
     }
 }

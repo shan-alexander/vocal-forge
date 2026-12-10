@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
 /// Latest schema version this build understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+/// A singer profile, with their optional microphone calibration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
     pub id: i64,
@@ -85,6 +86,7 @@ pub struct UserInput {
     pub notes: Option<String>,
 }
 
+/// A practice session: the span of time one singer was practising.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub id: i64,
@@ -104,6 +106,7 @@ pub struct NewResult {
     pub metrics: serde_json::Value,
 }
 
+/// A stored exercise result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExerciseResult {
     pub id: i64,
@@ -153,6 +156,7 @@ pub fn resolve_db_path(override_path: Option<std::ffi::OsString>) -> Result<Path
     Ok(dirs.data_dir().join("vocal-forge.sqlite3"))
 }
 
+/// The SQLite database: profiles, sessions, results, settings and progress queries.
 pub struct Db {
     conn: Connection,
 }
@@ -201,6 +205,7 @@ impl Db {
 
     // ---- users -----------------------------------------------------------
 
+    /// Create a profile (names are unique, case-insensitively).
     pub fn create_user(&self, input: &UserInput) -> Result<User> {
         let name = clean_name(&input.name)?;
         self.conn
@@ -217,6 +222,7 @@ impl Db {
             .context("user vanished after insert")
     }
 
+    /// Look up one profile by id.
     pub fn get_user(&self, id: i64) -> Result<Option<User>> {
         Ok(self
             .conn
@@ -399,6 +405,31 @@ impl Db {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The singer's local clock: `(hour 0–23, weekday 0–6 with 0 = Monday)`.
+    pub fn local_clock(&self) -> Result<(u32, u32)> {
+        Ok(self.conn.query_row(
+            "SELECT CAST(strftime('%H', 'now', 'localtime') AS INTEGER), \
+                    (CAST(strftime('%w', 'now', 'localtime') AS INTEGER) + 6) % 7",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Best overall score per exercise kind for a user (kinds with no scored result are absent).
+    pub fn best_scores(&self, user_id: i64) -> Result<std::collections::HashMap<String, f64>> {
+        let mut st = self.conn.prepare(
+            "SELECT r.kind, max(json_extract(r.metrics, '$.overall_score')) \
+             FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND json_extract(r.metrics, '$.overall_score') IS NOT NULL \
+             GROUP BY r.kind",
+        )?;
+        Ok(st
+            .query_map([user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Lowest and highest *held* notes ever recorded by the pitch-range exercise.
     pub fn range_bounds(&self, user_id: i64) -> Result<(Option<f64>, Option<f64>)> {
         Ok(self.conn.query_row(
@@ -412,6 +443,7 @@ impl Db {
 
     // ---- sessions --------------------------------------------------------
 
+    /// Mark a session as ended now.
     pub fn start_session(&self, user_id: i64) -> Result<Session> {
         self.conn
             .execute("INSERT INTO sessions (user_id) VALUES (?1)", [user_id])
@@ -420,6 +452,7 @@ impl Db {
             .context("session vanished after insert")
     }
 
+    /// Delete a user's sessions that ended without any results.
     pub fn get_session(&self, id: i64) -> Result<Option<Session>> {
         Ok(self
             .conn
@@ -458,6 +491,7 @@ impl Db {
 
     // ---- results ---------------------------------------------------------
 
+    /// Record one exercise result in a session.
     pub fn record_result(&self, session_id: i64, r: &NewResult) -> Result<ExerciseResult> {
         if r.kind.trim().is_empty() {
             bail!("a result needs an exercise kind");
@@ -489,6 +523,17 @@ impl Db {
                 result_from_row,
             )
             .context("result vanished after insert")
+    }
+
+    /// Move a result's timestamp `days_ago` days into the past. Used to seed demo
+    /// history and to test streaks; returns `false` if there is no such result.
+    pub fn set_result_age(&self, result_id: i64, days_ago: u32) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE exercise_results \
+             SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) WHERE id = ?1",
+            params![result_id, format!("-{days_ago} days")],
+        )?;
+        Ok(n == 1)
     }
 
     /// Most recent results for a user, newest first.
@@ -671,6 +716,81 @@ fn friendly_unique(e: rusqlite::Error, name: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backdated_results_build_streaks_and_weekly_activity() {
+        let db = Db::open_in_memory().unwrap();
+        let u = db
+            .create_user(&UserInput {
+                name: "Bo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s = db.start_session(u.id).unwrap();
+        let add = |days_ago: u32| {
+            let r = db
+                .record_result(
+                    s.id,
+                    &NewResult {
+                        kind: "humming".into(),
+                        completed: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(db.set_result_age(r.id, days_ago).unwrap());
+        };
+        for d in [0, 1, 2, 4] {
+            add(d);
+        }
+        let st = db.streaks(u.id).unwrap();
+        assert_eq!((st.current, st.best, st.done_today), (3, 3, true));
+        assert_eq!(db.activity(u.id, 7).unwrap(), [0, 0, 1, 0, 1, 1, 1]);
+        assert!(!db.set_result_age(9_999, 1).unwrap());
+    }
+
+    #[test]
+    fn local_clock_is_sane_and_best_scores_group_by_kind() {
+        let db = Db::open_in_memory().unwrap();
+        let (h, wd) = db.local_clock().unwrap();
+        assert!(h < 24 && wd < 7);
+        let u = db
+            .create_user(&UserInput {
+                name: "Ada".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s = db.start_session(u.id).unwrap();
+        for (kind, score) in [("humming", 40.0), ("humming", 80.0), ("lip_trill", 55.0)] {
+            db.record_result(
+                s.id,
+                &NewResult {
+                    kind: kind.into(),
+                    completed: true,
+                    metrics: serde_json::json!({ "overall_score": score }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        db.record_result(
+            s.id,
+            &NewResult {
+                kind: "pitch_range".into(),
+                completed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let best = db.best_scores(u.id).unwrap();
+        assert_eq!(best.get("humming"), Some(&80.0));
+        assert_eq!(best.get("lip_trill"), Some(&55.0));
+        assert!(
+            !best.contains_key("pitch_range"),
+            "unscored results are absent"
+        );
+        assert!(db.best_scores(u.id + 1).unwrap().is_empty());
+    }
     use serde_json::json;
 
     fn db() -> Db {
