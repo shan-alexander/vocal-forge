@@ -157,4 +157,78 @@ mod tests {
         assert_eq!(parse_note("H2"), None);
         assert_eq!(parse_note("C"), None);
     }
+
+    #[test]
+    fn name_parse_round_trip_for_every_midi_note() {
+        for m in -12..=140 {
+            assert_eq!(parse_note(&midi_name(m)), Some(m), "{}", midi_name(m));
+        }
+    }
+
+    #[test]
+    fn reading_recovers_note_and_cents_everywhere() {
+        for midi in 0..=127 {
+            for tenth in -499..=499 {
+                let cents = tenth as f32 / 10.0;
+                let hz = midi_to_hz(midi as f32 + cents / 100.0);
+                let r = NoteReading::from_hz(hz).unwrap();
+                assert_eq!(r.midi, midi, "{hz} Hz = midi {midi} {cents:+}¢");
+                assert!(
+                    (r.cents - cents).abs() < 0.2,
+                    "{hz}: {} vs {cents}",
+                    r.cents
+                );
+                assert!(r.cents.abs() <= 50.0 + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn cents_between_is_antisymmetric_and_additive() {
+        for (a, b, c) in [(100.0f32, 150.0, 400.0), (82.4, 440.0, 1046.5)] {
+            assert!((cents_between(a, b) + cents_between(b, a)).abs() < 1e-3);
+            assert!((cents_between(a, b) + cents_between(b, c) - cents_between(a, c)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn extreme_frequencies_do_not_panic() {
+        for hz in [f32::MIN_POSITIVE, 1e-30, 1e-6, 1e9, f32::MAX] {
+            let r = NoteReading::from_hz(hz).unwrap();
+            assert!(r.cents.is_finite());
+            let _ = r.label();
+        }
+        for hz in [f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0, 0.0, f32::NAN] {
+            assert!(NoteReading::from_hz(hz).is_none(), "{hz}");
+        }
+    }
+
+    #[test]
+    fn parse_note_never_panics_on_odd_input() {
+        for s in [
+            "",
+            " ",
+            "#",
+            "b",
+            "C#",
+            "Cb",
+            "C##4",
+            "C4x",
+            "é4",
+            "♯♭",
+            "A\u{301}4",
+            "A-",
+            "A99999999999",
+            "C-99999999999",
+            "\u{1F3A4}",
+            "Ab4",
+            "C♯4",
+            "D♭3",
+        ] {
+            let _ = parse_note(s);
+        }
+        assert_eq!(parse_note("C♯4"), Some(61));
+        assert_eq!(parse_note("D♭3"), Some(49));
+        assert_eq!(parse_note("  A4  "), Some(69));
+    }
 }

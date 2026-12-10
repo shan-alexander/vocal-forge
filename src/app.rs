@@ -9,7 +9,7 @@ use eframe::egui::{
 use serde_json::json;
 
 use crate::analysis::{CrescendoResult, Frame, RangeTracker, Tracker, analyze_crescendo};
-use crate::audio::{DemoInput, InputSource, MicInput, ToneOutput};
+use crate::audio::{DemoInput, InputSource, PendingMic, PendingTone, ToneOutput};
 use crate::db::{Db, ExerciseResult, NewResult, User, UserInput, UserStats};
 use crate::exercises::{ExerciseKind, VOICE_TYPES, default_target_midi};
 use crate::notes::{NoteReading, cents_between, hz_to_midi, midi_name, midi_to_hz};
@@ -51,6 +51,8 @@ enum Screen {
 #[derive(Default)]
 struct CrescendoState {
     recording: bool,
+    /// Target note (MIDI) fixed when the attempt began, so changing the picker mid-attempt can't skew the score.
+    target_midi: i32,
     start_t: f32,
     duration_secs: f32,
     frames: Vec<Frame>,
@@ -91,12 +93,16 @@ pub struct VocalForgeApp {
     screen: Screen,
 
     input: Option<Box<dyn InputSource>>,
+    input_pending: Option<PendingMic>,
     input_message: Option<String>,
+    scratch: Vec<f32>,
+    stall_notice: bool,
     tracker: Option<Tracker>,
     trace: VecDeque<Frame>,
     latest: Option<Frame>,
 
     tone: Option<ToneOutput>,
+    tone_pending: Option<PendingTone>,
     tone_message: Option<String>,
     tone_volume: f32,
 
@@ -122,11 +128,15 @@ impl VocalForgeApp {
             session_id: None,
             screen: Screen::Menu,
             input: None,
+            input_pending: None,
             input_message: None,
+            scratch: Vec::new(),
+            stall_notice: false,
             tracker: None,
             trace: VecDeque::new(),
             latest: None,
             tone: None,
+            tone_pending: None,
             tone_message: None,
             tone_volume: 0.25,
             target_midi: default_target_midi(None),
@@ -184,6 +194,8 @@ impl VocalForgeApp {
             return;
         }
         self.end_session();
+        // A result on screen belongs to the previous singer; don't let it be saved or shown as theirs.
+        self.cancel_attempts();
         self.current_user = id;
         self.history = None;
         if let (Some(db), Some(uid)) = (&self.db, id) {
@@ -215,19 +227,22 @@ impl VocalForgeApp {
 
     // ---- audio -----------------------------------------------------------
 
+    /// Begin opening the default microphone on its own thread (never blocks the UI).
     fn open_mic(&mut self) {
         self.input = None;
-        match MicInput::open() {
-            Ok(m) => {
-                self.input = Some(Box::new(m));
-                self.input_message = None;
-            }
+        self.input_message = None;
+        self.stall_notice = false;
+        self.input_pending = None;
+        match PendingMic::start(None) {
+            Ok(p) => self.input_pending = Some(p),
             Err(e) => self.input_message = Some(e),
         }
         self.reset_tracking();
     }
 
     fn use_demo_input(&mut self) {
+        self.input_pending = None;
+        self.input_message = None;
         self.input = Some(Box::new(DemoInput::start(midi_to_hz(
             self.target_midi as f32,
         ))));
@@ -246,19 +261,74 @@ impl VocalForgeApp {
         self.input.as_ref().is_some_and(|i| i.is_demo())
     }
 
+    /// Finish any microphone / tone output that was opening in the background.
+    fn poll_devices(&mut self) {
+        if let Some(p) = &mut self.input_pending
+            && let Some(result) = p.poll()
+        {
+            self.input_pending = None;
+            match result {
+                Ok(m) => self.input = Some(Box::new(m)),
+                Err(e) => self.input_message = Some(e),
+            }
+        }
+        if let Some(p) = &mut self.tone_pending
+            && let Some(result) = p.poll()
+        {
+            self.tone_pending = None;
+            match result {
+                Ok(t) => {
+                    t.set_hz(midi_to_hz(self.target_midi as f32));
+                    t.set_volume(self.tone_volume);
+                    self.tone = Some(t);
+                    self.tone_message = None;
+                }
+                Err(e) => self.tone_message = Some(e),
+            }
+        }
+        if let Some(t) = &self.tone
+            && let Some(err) = t.error()
+        {
+            self.tone_message = Some(format!("Output stopped: {err}"));
+            self.tone = None;
+        }
+    }
+
     /// Pull new audio, run the tracker, and route frames to the active exercise.
     fn pump_audio(&mut self) {
+        self.poll_devices();
         let Some(input) = &self.input else { return };
         if let Some(err) = input.error() {
             self.input_message = Some(format!("Microphone stopped: {err}"));
+        } else if !input.is_demo() {
+            // A device that is open but delivers nothing (unplugged, muted by the OS).
+            let stalled = input
+                .silence_age()
+                .is_some_and(|age| age > Duration::from_secs(2));
+            if stalled && !self.stall_notice {
+                self.stall_notice = true;
+                self.input_message = Some(
+                    "No audio is arriving from the microphone (unplugged or blocked?).".into(),
+                );
+            } else if !stalled && self.stall_notice {
+                self.stall_notice = false;
+                self.input_message = None;
+            }
         }
         input.set_demo_hz(midi_to_hz(self.target_midi as f32));
-        let samples = input.drain();
+        self.scratch.clear();
+        input.drain_into(&mut self.scratch);
         let sr = input.sample_rate();
-        if self.tracker.as_ref().is_none_or(|t| t.sample_rate() != sr) {
+        if self
+            .tracker
+            .as_ref()
+            .is_none_or(|t| t.sample_rate() != sr.max(8_000))
+        {
             self.tracker = Some(Tracker::new(sr));
         }
+        let samples = std::mem::take(&mut self.scratch);
         let frames = self.tracker.as_mut().expect("set above").push(&samples);
+        self.scratch = samples;
         for f in frames {
             self.trace.push_back(f);
             if self.crescendo.recording {
@@ -281,32 +351,51 @@ impl VocalForgeApp {
         }
     }
 
+    /// Navigate, abandoning any attempt in progress and silencing the tone, so
+    /// nothing keeps recording (or saving) behind another screen.
+    fn set_screen(&mut self, screen: Screen) {
+        if screen != self.screen {
+            self.cancel_attempts();
+            self.set_tone(false);
+            self.screen = screen;
+        }
+    }
+
+    /// Drop in-flight recordings and stale results (without saving).
+    fn cancel_attempts(&mut self) {
+        let duration = self.crescendo.duration_secs;
+        self.crescendo = CrescendoState {
+            duration_secs: duration,
+            ..Default::default()
+        };
+        self.range = RangeState::default();
+    }
+
     fn now(&self) -> f32 {
         self.latest.map_or(0.0, |f| f.t)
     }
 
     fn set_tone(&mut self, on: bool) {
-        if on && self.tone.is_none() {
-            match ToneOutput::open() {
-                Ok(t) => {
-                    self.tone = Some(t);
-                    self.tone_message = None;
-                }
-                Err(e) => {
-                    self.tone_message = Some(e);
-                    return;
-                }
+        let hz = midi_to_hz(self.target_midi as f32);
+        if on && self.tone.is_none() && self.tone_pending.is_none() {
+            self.tone_message = None;
+            match PendingTone::start(None) {
+                Ok(p) => self.tone_pending = Some(p),
+                Err(e) => self.tone_message = Some(e),
             }
         }
+        if let Some(p) = &self.tone_pending {
+            p.preset(hz, self.tone_volume, on);
+        }
         if let Some(t) = &self.tone {
-            t.set_hz(midi_to_hz(self.target_midi as f32));
+            t.set_hz(hz);
             t.set_volume(self.tone_volume);
             t.set_playing(on);
         }
     }
 
     fn tone_playing(&self) -> bool {
-        self.tone.as_ref().is_some_and(|t| t.is_playing())
+        self.tone.as_ref().is_some_and(|t| t.is_playing()) || self.tone_pending.is_some()
     }
 
     // ---- exercises -------------------------------------------------------
@@ -315,7 +404,9 @@ impl VocalForgeApp {
         if let Some(i) = &self.input {
             i.restart_demo(self.crescendo.duration_secs);
         }
+        let target_midi = self.target_midi;
         let c = &mut self.crescendo;
+        c.target_midi = target_midi;
         c.recording = true;
         c.start_t = self.latest.map_or(0.0, |f| f.t);
         c.frames.clear();
@@ -349,8 +440,8 @@ impl VocalForgeApp {
             resonance_score: None,
             completed: r.completed,
             metrics: json!({
-                "target_midi": self.target_midi,
-                "target_note": midi_name(self.target_midi),
+                "target_midi": self.crescendo.target_midi,
+                "target_note": midi_name(self.crescendo.target_midi),
                 "planned_secs": self.crescendo.duration_secs,
                 "demo_input": self.is_demo(),
                 "result": r,
@@ -494,7 +585,7 @@ impl VocalForgeApp {
                     (a, b) => a == b,
                 };
                 if ui.selectable_label(active, label).clicked() {
-                    self.screen = screen;
+                    self.set_screen(screen);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -567,7 +658,7 @@ impl VocalForgeApp {
             ui.horizontal(|ui| {
                 ui.colored_label(OK, "No profile selected — results won't be saved.");
                 if ui.button("Create a profile").clicked() {
-                    self.screen = Screen::Profiles;
+                    self.set_screen(Screen::Profiles);
                 }
             });
         }
@@ -590,7 +681,7 @@ impl VocalForgeApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if kind.is_ready() { "Start" } else { "Preview" };
                         if ui.button(label).clicked() {
-                            self.screen = Screen::Exercise(kind);
+                            self.set_screen(Screen::Exercise(kind));
                         }
                     });
                 });
@@ -602,8 +693,7 @@ impl VocalForgeApp {
     fn exercise(&mut self, ui: &mut egui::Ui, kind: ExerciseKind) {
         ui.horizontal(|ui| {
             if ui.button("< Exercises").clicked() {
-                self.screen = Screen::Menu;
-                self.set_tone(false);
+                self.set_screen(Screen::Menu);
             }
             ui.heading(kind.title());
         });
@@ -618,6 +708,13 @@ impl VocalForgeApp {
     }
 
     fn input_banner(&mut self, ui: &mut egui::Ui) {
+        if self.input_pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Opening the microphone…");
+            });
+            return;
+        }
         if self.input.is_some() && self.input_message.is_none() {
             ui.horizontal(|ui| {
                 if self.is_demo() {
@@ -1220,10 +1317,9 @@ fn fmt_note(hz: Option<f32>) -> String {
 
 /// `2026-12-09T23:57:01.123Z` → `2026-12-09 23:57 UTC`.
 fn fmt_ts(ts: &str) -> String {
-    if ts.len() >= 16 {
-        format!("{} UTC", ts[..16].replacen('T', " ", 1))
-    } else {
-        ts.to_owned()
+    match ts.get(..16) {
+        Some(head) => format!("{} UTC", head.replacen('T', " ", 1)),
+        None => ts.to_owned(),
     }
 }
 

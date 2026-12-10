@@ -49,7 +49,7 @@ impl Yin {
     /// Create a detector for `min_hz..=max_hz` with YIN's absolute `threshold`
     /// (0.10–0.20 is typical; lower is stricter).
     pub fn new(sample_rate: u32, min_hz: f32, max_hz: f32, threshold: f32) -> Self {
-        assert!(sample_rate > 0, "sample rate must be positive");
+        assert!(sample_rate >= 4000, "sample rate must be at least 4 kHz");
         assert!(
             min_hz > 0.0 && max_hz > min_hz,
             "need 0 < min_hz < max_hz (got {min_hz}..{max_hz})"
@@ -80,9 +80,14 @@ impl Yin {
         self.sample_rate as u32
     }
 
-    /// Change the RMS below which a frame counts as silence.
+    /// Change the (DC-removed) RMS below which a frame counts as silence.
     pub fn set_silence_rms(&mut self, rms: f32) {
-        self.silence_rms = rms.max(0.0);
+        self.silence_rms = if rms.is_finite() { rms.max(0.0) } else { 1e-3 };
+    }
+
+    /// Set the silence gate in dBFS (see [`Yin::set_silence_rms`]).
+    pub fn set_silence_db(&mut self, db: f32) {
+        self.set_silence_rms(10f32.powf(db / 20.0));
     }
 
     /// Estimate the pitch of the **last** [`Yin::frame_len`] samples of `samples`.
@@ -94,7 +99,7 @@ impl Yin {
             return None;
         }
         let x = &samples[samples.len() - need..];
-        if rms(&x[..self.window]) < self.silence_rms {
+        if ac_rms(&x[..self.window]) < self.silence_rms {
             return None;
         }
 
@@ -159,6 +164,17 @@ pub fn rms(samples: &[f32]) -> f32 {
         return 0.0;
     }
     let sum: f32 = samples.iter().map(|s| s * s).sum();
+    (sum / samples.len() as f32).sqrt()
+}
+
+/// RMS of `samples` after removing their mean, so a DC offset (common on cheap
+/// microphones) is not mistaken for sound.
+pub fn ac_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+    let sum: f32 = samples.iter().map(|s| (s - mean) * (s - mean)).sum();
     (sum / samples.len() as f32).sqrt()
 }
 
@@ -267,5 +283,169 @@ mod tests {
         assert!((to_dbfs(0.1) + 20.0).abs() < 1e-4);
         assert_eq!(to_dbfs(0.0), -100.0);
         assert_eq!(rms(&[]), 0.0);
+    }
+
+    // ---- robustness / property-style tests -------------------------------
+
+    /// Tiny deterministic generator so the "random" tests are reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32) / (1u64 << 24) as f32
+        }
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.next()
+        }
+    }
+
+    fn sine_phase(hz: f32, sr: u32, n: usize, amp: f32, phase: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| amp * (TAU * hz * i as f32 / sr as f32 + phase).sin())
+            .collect()
+    }
+
+    #[test]
+    fn every_semitone_d2_to_c6_is_within_one_percent() {
+        for sr in [44_100u32, 48_000] {
+            let mut yin = Yin::for_voice(sr);
+            for midi in 38..=84 {
+                let hz = 440.0 * 2f32.powf((midi as f32 - 69.0) / 12.0);
+                let est = yin
+                    .detect(&sine(hz, sr, yin.frame_len(), 0.4))
+                    .unwrap_or_else(|| panic!("no pitch for midi {midi} ({hz:.1} Hz) @ {sr}"));
+                assert_within_1pct(est.hz, hz);
+            }
+        }
+    }
+
+    #[test]
+    fn random_frequency_phase_and_amplitude() {
+        let mut rng = Lcg(42);
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        for _ in 0..300 {
+            let hz = 70.0 * (1000.0f32 / 70.0).powf(rng.next());
+            let amp = rng.range(0.01, 0.9);
+            let phase = rng.range(0.0, TAU);
+            let x = sine_phase(hz, sr, yin.frame_len(), amp, phase);
+            let est = yin
+                .detect(&x)
+                .unwrap_or_else(|| panic!("no pitch for {hz:.2} Hz amp {amp:.3}"));
+            assert_within_1pct(est.hz, hz);
+        }
+    }
+
+    #[test]
+    fn other_sample_rates() {
+        for sr in [8_000u32, 11_025, 16_000, 22_050, 96_000] {
+            let mut yin = Yin::for_voice(sr);
+            for hz in [110.0, 220.0, 440.0] {
+                let est = yin
+                    .detect(&sine(hz, sr, yin.frame_len(), 0.4))
+                    .unwrap_or_else(|| panic!("no pitch for {hz} @ {sr}"));
+                assert_within_1pct(est.hz, hz);
+            }
+        }
+    }
+
+    #[test]
+    fn dc_offset_is_ignored() {
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        let x: Vec<f32> = sine(220.0, sr, yin.frame_len(), 0.3)
+            .iter()
+            .map(|s| s + 0.4)
+            .collect();
+        assert_within_1pct(yin.detect(&x).expect("pitch").hz, 220.0);
+        // A constant offset with no sound is silence, not a pitch.
+        assert!(yin.detect(&vec![0.4; yin.frame_len()]).is_none());
+        assert!(yin.detect(&vec![-0.2; yin.frame_len()]).is_none());
+    }
+
+    #[test]
+    fn heavily_clipped_voice_is_still_found() {
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        for hz in [110.0, 196.0, 330.0] {
+            let x: Vec<f32> = harmonic(hz, sr, yin.frame_len())
+                .iter()
+                .map(|s| (s * 8.0).clamp(-1.0, 1.0))
+                .collect();
+            assert_within_1pct(yin.detect(&x).expect("pitch").hz, hz);
+        }
+    }
+
+    #[test]
+    fn moderate_noise_does_not_move_the_estimate() {
+        let mut rng = Lcg(7);
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        for hz in [130.8, 261.6, 523.3] {
+            let x: Vec<f32> = sine(hz, sr, yin.frame_len(), 0.3)
+                .iter()
+                .map(|s| s + rng.range(-0.03, 0.03))
+                .collect();
+            assert_within_1pct(yin.detect(&x).expect("pitch").hz, hz);
+        }
+    }
+
+    #[test]
+    fn weak_fundamental_is_not_reported_an_octave_up() {
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        for f0 in [110.0f32, 165.0, 220.0] {
+            let x: Vec<f32> = (0..yin.frame_len())
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.15 * (TAU * f0 * t).sin()
+                        + (2..=5)
+                            .map(|k| 0.3 * (TAU * f0 * k as f32 * t).sin())
+                            .sum::<f32>()
+                })
+                .collect();
+            assert_within_1pct(yin.detect(&x).expect("pitch").hz, f0);
+        }
+    }
+
+    #[test]
+    fn non_finite_input_never_panics_or_reports_a_pitch() {
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        let n = yin.frame_len();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = sine(220.0, sr, n, 0.3);
+            x[n / 2] = bad;
+            if let Some(e) = yin.detect(&x) {
+                assert!(e.hz.is_finite() && e.hz > 0.0);
+            }
+            assert!(yin.detect(&vec![bad; n]).is_none());
+        }
+    }
+
+    #[test]
+    fn silence_gate_can_be_raised() {
+        let sr = 48_000;
+        let mut yin = Yin::for_voice(sr);
+        let x = sine(220.0, sr, yin.frame_len(), 0.01); // about -43 dBFS
+        assert!(yin.detect(&x).is_some());
+        yin.set_silence_db(-30.0);
+        assert!(yin.detect(&x).is_none());
+        yin.set_silence_db(f32::NAN);
+        assert!(
+            yin.detect(&x).is_some(),
+            "NaN falls back to the default gate"
+        );
+    }
+
+    #[test]
+    fn ac_rms_removes_offset() {
+        assert!(ac_rms(&[0.5; 100]) < 1e-6);
+        let x = sine(440.0, 48_000, 48_000, 1.0);
+        assert!((ac_rms(&x) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert_eq!(ac_rms(&[]), 0.0);
     }
 }

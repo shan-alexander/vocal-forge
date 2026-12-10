@@ -13,4 +13,5 @@ pub mod db;
 pub mod exercises;
 pub mod notes;
 pub mod pitch;
+pub mod ring;
 pub mod synth;

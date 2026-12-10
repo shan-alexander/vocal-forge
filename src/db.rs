@@ -149,6 +149,8 @@ impl Db {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
+        // Wait (up to 5 s) rather than fail if another Vocal Forge window holds the lock.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -177,21 +179,7 @@ impl Db {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let current = self.schema_version()?;
-        if current > SCHEMA_VERSION {
-            bail!(
-                "database schema v{current} is newer than this build supports (v{SCHEMA_VERSION}); \
-                 update Vocal Forge"
-            );
-        }
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(sql)
-                .with_context(|| format!("applying migration v{}", i + 1))?;
-            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-            tx.commit()?;
-        }
-        Ok(())
+        migrate_with(&mut self.conn, MIGRATIONS)
     }
 
     // ---- users -----------------------------------------------------------
@@ -316,6 +304,9 @@ impl Db {
     // ---- results ---------------------------------------------------------
 
     pub fn record_result(&self, session_id: i64, r: &NewResult) -> Result<ExerciseResult> {
+        if r.kind.trim().is_empty() {
+            bail!("a result needs an exercise kind");
+        }
         let metrics = if r.metrics.is_null() {
             "{}".to_owned()
         } else {
@@ -328,9 +319,9 @@ impl Db {
             params![
                 session_id,
                 r.kind,
-                r.lowest_hz,
-                r.highest_hz,
-                r.resonance_score,
+                sane_hz(r.lowest_hz),
+                sane_hz(r.highest_hz),
+                r.resonance_score.filter(|v| v.is_finite()),
                 r.completed,
                 metrics
             ],
@@ -400,6 +391,42 @@ impl Db {
     }
 }
 
+/// Apply the not-yet-applied entries of `migrations` in order, each in its own
+/// transaction together with its `user_version` bump, so a failed migration
+/// leaves the database exactly as it was.
+///
+/// Migrations must not toggle `PRAGMA foreign_keys` (a no-op inside a
+/// transaction); rebuild tables with the 12-step recipe without touching it.
+fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    let latest = migrations.len() as i64;
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current < 0 {
+        bail!("database reports an invalid schema version ({current}); it may be corrupt");
+    }
+    if current > latest {
+        bail!(
+            "database schema v{current} is newer than this build supports (v{latest}); \
+             update Vocal Forge"
+        );
+    }
+    for (i, sql) in migrations.iter().enumerate().skip(current as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("applying migration v{}", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Keep only finite, positive frequencies (NaN/∞ must never reach the database).
+fn sane_hz(hz: Option<f64>) -> Option<f64> {
+    hz.filter(|h| h.is_finite() && *h > 0.0 && *h < 100_000.0)
+}
+
+/// Longest profile name accepted, in characters.
+pub const MAX_NAME_CHARS: usize = 60;
+
 const RESULT_SELECT: &str = "SELECT r.id, r.session_id, r.kind, r.lowest_hz, r.highest_hz, \
      r.resonance_score, r.completed, r.metrics, r.created_at FROM exercise_results r";
 
@@ -432,6 +459,9 @@ fn clean_name(name: &str) -> Result<String> {
     let n = name.trim();
     if n.is_empty() {
         bail!("name can't be empty");
+    }
+    if n.chars().count() > MAX_NAME_CHARS {
+        bail!("name is too long (at most {MAX_NAME_CHARS} characters)");
     }
     Ok(n.to_owned())
 }
@@ -800,5 +830,148 @@ mod tests {
         assert!(p.ends_with("vocal-forge.sqlite3"), "{}", p.display());
         let p = resolve_db_path(None).unwrap();
         assert!(p.ends_with("vocal-forge.sqlite3"), "{}", p.display());
+    }
+
+    #[test]
+    fn negative_schema_version_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", -3).unwrap();
+        let err = Db::init(conn).err().unwrap().to_string();
+        assert!(err.contains("invalid schema version"), "{err}");
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_completely() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let good = "CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);";
+        let bad = "CREATE TABLE b (x INTEGER); INSERT INTO nope VALUES (1);";
+        migrate_with(&mut conn, &[good]).unwrap();
+        let err = migrate_with(&mut conn, &[good, bad]).unwrap_err();
+        assert!(format!("{err:#}").contains("migration v2"), "{err:#}");
+        // v1 stands; v2's half-applied CREATE TABLE b was rolled back.
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let b_exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_exists, 0);
+    }
+
+    #[test]
+    fn upgrades_preserve_existing_data_and_resume() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute(
+            "INSERT INTO users (name, voice_type) VALUES ('Old', 'Bass')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO sessions (user_id) VALUES (1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO exercise_results (session_id, kind, completed) VALUES (1, 'crescendo', 1)",
+            [],
+        )
+        .unwrap();
+        // Run the full list (a no-op while only v1 exists, an upgrade once v2+ do).
+        migrate_with(&mut conn, MIGRATIONS).unwrap();
+        migrate_with(&mut conn, MIGRATIONS).unwrap(); // idempotent
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let (name, voice): (String, String) = conn
+            .query_row("SELECT name, voice_type FROM users", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((name.as_str(), voice.as_str()), ("Old", "Bass"));
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM exercise_results", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn non_finite_frequencies_are_not_stored_and_names_are_capped() {
+        let db = db();
+        let a = alice(&db);
+        let s = db.start_session(a.id).unwrap();
+        let r = db
+            .record_result(
+                s.id,
+                &NewResult {
+                    kind: "x".into(),
+                    lowest_hz: Some(f64::NAN),
+                    highest_hz: Some(f64::INFINITY),
+                    resonance_score: Some(f64::NAN),
+                    metrics: json!({"v": null}),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (r.lowest_hz, r.highest_hz, r.resonance_score),
+            (None, None, None)
+        );
+        assert!(
+            db.record_result(
+                s.id,
+                &NewResult {
+                    kind: "  ".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let long = "x".repeat(MAX_NAME_CHARS + 1);
+        assert!(
+            db.create_user(&UserInput {
+                name: long,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let ok = "é".repeat(MAX_NAME_CHARS);
+        assert!(
+            db.create_user(&UserInput {
+                name: ok,
+                ..Default::default()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn corrupt_file_is_an_error_not_a_panic() {
+        let dir = std::env::temp_dir().join(format!("vf-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.sqlite3");
+        std::fs::write(
+            &path,
+            b"this is definitely not a sqlite database, just text",
+        )
+        .unwrap();
+        assert!(Db::open(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_connections_share_one_file() {
+        let dir = std::env::temp_dir().join(format!("vf-share-{}", std::process::id()));
+        let path = dir.join("shared.sqlite3");
+        let a = Db::open(&path).unwrap();
+        let b = Db::open(&path).unwrap();
+        alice(&a);
+        assert_eq!(b.list_users().unwrap().len(), 1);
+        drop((a, b));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

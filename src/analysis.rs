@@ -18,10 +18,22 @@ pub struct Frame {
     pub db: f32,
 }
 
+/// Highest rate the pitch detector itself runs at; faster input is decimated so
+/// 96/192 kHz interfaces don't make the UI thread do 4–16× the work.
+const MAX_DETECT_RATE: u32 = 32_000;
+/// If more than this many seconds of audio are queued the tracker skips ahead
+/// (keeping time correct) instead of falling further behind.
+const MAX_BACKLOG_SECS: f64 = 1.0;
+
 /// Streaming pitch + loudness tracker over mono samples.
 #[derive(Debug, Clone)]
 pub struct Tracker {
     yin: Yin,
+    /// Input sample rate (before decimation).
+    input_rate: u32,
+    /// Input samples averaged into one detector sample.
+    decimate: usize,
+    /// Hop size in input samples (a multiple of `decimate`).
     hop: usize,
     window: Vec<f32>,
     pending: Vec<f32>,
@@ -29,15 +41,20 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// A voice tracker at `sample_rate` producing a frame every ~10.7 ms at 48 kHz.
+    /// A voice tracker at `sample_rate` producing ~94 frames per second.
+    ///
+    /// Rates below 8 kHz are treated as 8 kHz so a broken device can't cause a panic.
     pub fn new(sample_rate: u32) -> Self {
-        let yin = Yin::for_voice(sample_rate);
-        // ~93 frames/s at 48 kHz: smooth trace, cheap enough for the UI thread.
-        let hop = (sample_rate as usize / 94).max(64);
+        let sr = sample_rate.max(8_000);
+        let decimate = (sr / MAX_DETECT_RATE).max(1) as usize;
+        let yin = Yin::for_voice(sr / decimate as u32);
+        let hop = ((sr as usize / 94) / decimate).max(32) * decimate;
         Self {
             window: Vec::with_capacity(yin.frame_len()),
             pending: Vec::with_capacity(hop * 4),
             yin,
+            input_rate: sr,
+            decimate,
             hop,
             consumed: 0,
         }
@@ -45,17 +62,30 @@ impl Tracker {
 
     /// Sample rate the tracker expects.
     pub fn sample_rate(&self) -> u32 {
-        self.yin.sample_rate()
+        self.input_rate
     }
 
     /// Seconds per frame.
     pub fn hop_secs(&self) -> f32 {
-        self.hop as f32 / self.yin.sample_rate() as f32
+        self.hop as f32 / self.input_rate as f32
+    }
+
+    /// Set the loudness (dBFS, DC removed) below which audio counts as silence.
+    pub fn set_gate_db(&mut self, db: f32) {
+        self.yin.set_silence_db(db);
     }
 
     /// Feed samples; returns the frames completed by them.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Frame> {
         self.pending.extend_from_slice(samples);
+        // Fell badly behind (UI stall)? Skip the oldest audio but keep the clock right.
+        let max_backlog = (self.input_rate as f64 * MAX_BACKLOG_SECS) as usize;
+        if self.pending.len() > max_backlog {
+            let drop = (self.pending.len() - max_backlog) / self.hop * self.hop;
+            self.pending.drain(..drop);
+            self.consumed += drop as u64;
+            self.window.clear();
+        }
         let mut out = Vec::new();
         let frame_len = self.yin.frame_len();
         let mut start = 0;
@@ -63,7 +93,15 @@ impl Tracker {
             let chunk = &self.pending[start..start + self.hop];
             start += self.hop;
             self.consumed += self.hop as u64;
-            self.window.extend_from_slice(chunk);
+            if self.decimate == 1 {
+                self.window.extend_from_slice(chunk);
+            } else {
+                self.window.extend(
+                    chunk
+                        .chunks_exact(self.decimate)
+                        .map(|g| g.iter().sum::<f32>() / self.decimate as f32),
+                );
+            }
             if self.window.len() > frame_len {
                 let excess = self.window.len() - frame_len;
                 self.window.drain(..excess);
@@ -75,7 +113,7 @@ impl Tracker {
                 None
             };
             out.push(Frame {
-                t: self.consumed as f32 / self.yin.sample_rate() as f32,
+                t: (self.consumed as f64 / self.input_rate as f64) as f32,
                 hz: est.map(|e| e.hz),
                 clarity: est.map_or(0.0, |e| e.clarity),
                 db,
@@ -156,8 +194,16 @@ pub fn analyze_crescendo(
         .map(|v| cents_between(target_hz, v.1))
         .collect();
     let n = cents.len() as f32;
-    let mean_c = cents.iter().sum::<f32>() / n;
-    let sd = (cents.iter().map(|c| (c - mean_c).powi(2)).sum::<f32>() / n).sqrt();
+    // Wobble is measured on frames near the sung pitch, so a tracker glitch
+    // (an octave jump, a cracked note) doesn't swamp the stability score.
+    let median_c = cents_between(target_hz, median_hz);
+    let near: Vec<f32> = cents
+        .iter()
+        .copied()
+        .filter(|c| (c - median_c).abs() <= 600.0)
+        .collect();
+    let mean_c = near.iter().sum::<f32>() / near.len() as f32;
+    let sd = (near.iter().map(|c| (c - mean_c).powi(2)).sum::<f32>() / near.len() as f32).sqrt();
     let mean_abs = cents.iter().map(|c| c.abs()).sum::<f32>() / n;
     let on_target = cents.iter().filter(|c| c.abs() <= 50.0).count() as f32 / n;
     let tight = cents.iter().filter(|c| c.abs() <= 25.0).count() as f32 / n;
@@ -180,8 +226,9 @@ pub fn analyze_crescendo(
         duration_secs: duration,
         voiced_secs,
         median_hz,
-        lowest_hz: hzs[0],
-        highest_hz: hzs[hzs.len() - 1],
+        // 5th / 95th percentile: robust against single-frame glitches.
+        lowest_hz: percentile_sorted(&hzs, 0.05),
+        highest_hz: percentile_sorted(&hzs, 0.95),
         pitch_sd_cents: sd,
         mean_abs_cents_off: mean_abs,
         on_target_ratio: on_target,
@@ -196,6 +243,12 @@ pub fn analyze_crescendo(
         overall_score: overall,
         completed,
     })
+}
+
+/// Value at fraction `q` (0..=1) of an ascending-sorted, non-empty slice.
+pub fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
+    let idx = ((sorted.len() - 1) as f32 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx]
 }
 
 /// Least-squares slope and Pearson correlation of `(x, y)` points.
@@ -411,5 +464,106 @@ mod tests {
         assert!((lo - 48.0).abs() < 0.01, "{lo}");
         assert!((hi - 67.0).abs() < 0.01, "{hi}");
         assert!((rt.span_semitones().unwrap() - 19.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn tracker_survives_extreme_rates_and_chunking() {
+        for sr in [1u32, 4_000, 8_000, 22_050, 44_100, 96_000, 192_000] {
+            let mut tr = Tracker::new(sr);
+            let real = sr.max(8_000);
+            assert_eq!(tr.sample_rate(), real);
+            let x: Vec<f32> = (0..real as usize)
+                .map(|i| 0.3 * (std::f32::consts::TAU * 220.0 * i as f32 / real as f32).sin())
+                .collect();
+            let frames: Vec<Frame> = x.chunks(1000).flat_map(|c| tr.push(c)).collect();
+            assert!(frames.len() > 60, "sr {sr}: {} frames", frames.len());
+            let voiced: Vec<f32> = frames.iter().filter_map(|f| f.hz).collect();
+            assert!(voiced.len() > frames.len() / 2, "sr {sr}");
+            for v in voiced {
+                assert!((v - 220.0).abs() / 220.0 < 0.01, "sr {sr}: {v}");
+            }
+            let last = frames.last().unwrap().t;
+            assert!((last - 1.0).abs() < 0.05, "sr {sr}: clock {last}");
+        }
+    }
+
+    #[test]
+    fn tracker_skips_ahead_when_far_behind_but_keeps_time() {
+        let mut tr = Tracker::new(48_000);
+        // Ten seconds arrive in one go (a UI stall).
+        let x = vec![0.0f32; 480_000];
+        let frames = tr.push(&x);
+        assert!(
+            frames.len() < 120,
+            "only ~1 s is analysed, got {}",
+            frames.len()
+        );
+        let t = frames.last().unwrap().t;
+        assert!(
+            (t - 10.0).abs() < 0.05,
+            "clock must still read 10 s, got {t}"
+        );
+    }
+
+    #[test]
+    fn tracker_gate_rejects_quiet_sound() {
+        let mut tr = Tracker::new(48_000);
+        let quiet: Vec<f32> = (0..48_000)
+            .map(|i| 0.005 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        assert!(tr.push(&quiet).iter().any(|f| f.hz.is_some()));
+        let mut tr = Tracker::new(48_000);
+        tr.set_gate_db(-30.0);
+        assert!(tr.push(&quiet).iter().all(|f| f.hz.is_none()));
+    }
+
+    #[test]
+    fn long_runs_keep_a_precise_clock() {
+        let mut tr = Tracker::new(48_000);
+        let chunk = vec![0.0f32; 48_000];
+        let mut last = 0.0;
+        for _ in 0..600 {
+            // ten minutes
+            if let Some(f) = tr.push(&chunk).last() {
+                last = f.t;
+            }
+        }
+        assert!((last - 600.0).abs() < 0.02, "{last}");
+    }
+
+    #[test]
+    fn a_glitch_frame_does_not_ruin_scores() {
+        let target = midi_to_hz(57.0);
+        let mut frames: Vec<Frame> = (0..300)
+            .map(|i| Frame {
+                t: i as f32 * 0.0107,
+                hz: Some(target * 2f32.powf(((i as f32 * 0.4).sin() * 8.0) / 1200.0)),
+                clarity: 1.0,
+                db: -40.0 + i as f32 * 0.08,
+            })
+            .collect();
+        let clean = analyze_crescendo(&frames, target, 3.0).unwrap();
+        // One octave-error frame and one sub-bass glitch.
+        frames[100].hz = Some(target * 2.0);
+        frames[200].hz = Some(40.0);
+        let noisy = analyze_crescendo(&frames, target, 3.0).unwrap();
+        assert!(
+            noisy.pitch_sd_cents < clean.pitch_sd_cents + 3.0,
+            "{noisy:?}"
+        );
+        assert!(
+            noisy.highest_hz < target * 1.05,
+            "range uses a robust percentile"
+        );
+        assert!(noisy.lowest_hz > target * 0.95);
+        assert!(noisy.on_target_ratio > 0.98);
+    }
+
+    #[test]
+    fn percentile_edges() {
+        assert_eq!(percentile_sorted(&[5.0], 0.5), 5.0);
+        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 0.0), 1.0);
+        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 1.0), 3.0);
+        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 9.0), 3.0);
     }
 }
