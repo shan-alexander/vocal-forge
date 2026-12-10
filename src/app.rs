@@ -1,124 +1,381 @@
-//! The egui application: menu, exercises, profiles and history.
+//! The egui application: state, audio plumbing and the exercise state machines.
+//! Screens are drawn in [`crate::views`] (home, profiles, history, settings) and
+//! [`crate::ui_exercises`] (one screen per exercise).
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::time::Duration;
 
-use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::json;
 
 use crate::analysis::{CrescendoResult, Frame, RangeTracker, Tracker, analyze_crescendo};
-use crate::audio::{DemoInput, InputSource, PendingMic, PendingTone, ToneOutput};
-use crate::db::{Db, ExerciseResult, NewResult, User, UserInput, UserStats};
-use crate::exercises::{ExerciseKind, VOICE_TYPES, default_target_midi};
-use crate::notes::{NoteReading, cents_between, hz_to_midi, midi_name, midi_to_hz};
+use crate::audio::{
+    DemoInput, InputSource, PendingMic, PendingTone, ToneOutput, list_input_devices,
+    list_output_devices,
+};
+use crate::db::{Db, ExerciseResult, NewResult, Streaks, User, UserStats};
+use crate::exercises::{ExerciseKind, default_target_midi, pick_match_targets};
+use crate::notes::{hz_to_midi, midi_name, midi_to_hz};
+use crate::scoring::{
+    BreathingPlan, BreathingResult, CONTOURS, DEFAULT_GATE_DB, HumResult, MatchResult, MatchStatus,
+    MatchTracker, NoiseCalibration, RoundOutcome, TrillResult, analyze_breathing, analyze_hum,
+    analyze_match, analyze_trill, calibrate_noise,
+};
+use crate::synth::DemoMode;
+use crate::theme::{self, Fx};
 
-/// Seconds of pitch history shown in the live trace.
-const TRACE_SECS: f32 = 8.0;
+/// Seconds of pitch history kept for the scrolling scope.
+pub(crate) const TRACE_SECS: f32 = 10.0;
 /// Lowest / highest target notes offered (C2..C6).
-const TARGET_RANGE: std::ops::RangeInclusive<i32> = 36..=84;
+pub(crate) const TARGET_RANGE: std::ops::RangeInclusive<i32> = 36..=84;
+/// "Get ready" time before a timed attempt starts.
+pub(crate) const COUNT_IN_SECS: f32 = 2.5;
+/// How long the room is measured during calibration.
+pub(crate) const CALIB_SECS: f32 = 3.0;
+/// Rounds in a pitch-matching game.
+pub(crate) const MATCH_ROUNDS: usize = 5;
+/// Cents either side of the target that count as "on the note" in the matching game.
+pub(crate) const MATCH_TOLERANCE_CENTS: f32 = 35.0;
+/// How long the note must be held to lock on, seconds.
+pub(crate) const MATCH_HOLD_SECS: f32 = 0.5;
+/// Seconds the reference note plays at the start of a round.
+pub(crate) const MATCH_LISTEN_SECS: f32 = 1.6;
+/// Seconds a round waits for a hit before counting it a miss.
+pub(crate) const MATCH_SING_SECS: f32 = 9.0;
+/// Pause after a round (to show the result) before the next.
+pub(crate) const MATCH_PAUSE_SECS: f32 = 1.2;
 
-const GOOD: Color32 = Color32::from_rgb(80, 200, 120);
-const OK: Color32 = Color32::from_rgb(230, 190, 60);
-const BAD: Color32 = Color32::from_rgb(230, 90, 80);
-const ACCENT: Color32 = Color32::from_rgb(90, 160, 255);
-
-/// Start the native window.
-pub fn run() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Vocal Forge")
-            .with_inner_size([1040.0, 760.0])
-            .with_min_inner_size([760.0, 560.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Vocal Forge",
-        options,
-        Box::new(|_cc| Ok(Box::new(VocalForgeApp::new()))),
-    )
-}
-
+/// Where the user is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    Menu,
+pub(crate) enum Screen {
+    /// "Who's practising?"
+    Welcome,
+    Home,
     Exercise(ExerciseKind),
     Profiles,
     History,
+    Settings,
 }
 
-#[derive(Default)]
-struct CrescendoState {
-    recording: bool,
-    /// Target note (MIDI) fixed when the attempt began, so changing the picker mid-attempt can't skew the score.
-    target_midi: i32,
-    start_t: f32,
-    duration_secs: f32,
-    frames: Vec<Frame>,
-    result: Option<CrescendoResult>,
+/// Lifecycle of a timed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Phase {
+    #[default]
+    Idle,
+    /// Counting down ("get ready").
+    CountIn,
+    Running,
+    /// Finished; a result is on screen.
+    Done,
+}
+
+/// Bookkeeping shared by every timed attempt.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Attempt {
+    pub phase: Phase,
+    /// Audio-clock time the timed part began (`t_begin` + count-in).
+    pub t_start: f32,
     /// `Some(id)` once the current result is in the database.
-    saved_id: Option<i64>,
-    message: Option<String>,
+    pub saved_id: Option<i64>,
+    pub message: Option<String>,
 }
 
-#[derive(Default)]
-struct RangeState {
-    recording: bool,
-    start_t: f32,
-    tracker: RangeTracker,
-    finished: bool,
-    saved_id: Option<i64>,
-    message: Option<String>,
+impl Attempt {
+    /// Start counting in at `now`.
+    pub fn begin(&mut self, now: f32, count_in: f32) {
+        *self = Attempt {
+            phase: Phase::CountIn,
+            t_start: now + count_in,
+            ..Default::default()
+        };
+    }
+
+    /// Whether the attempt is counting in or running.
+    pub fn active(&self) -> bool {
+        matches!(self.phase, Phase::CountIn | Phase::Running)
+    }
+
+    /// Move from count-in to running when the time comes. Returns `true` exactly
+    /// when the attempt has just started running.
+    pub fn advance(&mut self, now: f32) -> bool {
+        if self.phase == Phase::CountIn && now >= self.t_start {
+            self.phase = Phase::Running;
+            return true;
+        }
+        false
+    }
+
+    /// Seconds into the timed part (negative during the count-in).
+    pub fn elapsed(&self, now: f32) -> f32 {
+        now - self.t_start
+    }
 }
 
+/// Sustained-vowel crescendo.
+pub(crate) struct CrescendoState {
+    pub att: Attempt,
+    pub target_midi: i32,
+    pub secs: f32,
+    pub frames: Vec<Frame>,
+    pub result: Option<CrescendoResult>,
+}
+
+/// Humming.
+pub(crate) struct HumState {
+    pub att: Attempt,
+    pub target_midi: i32,
+    pub secs: f32,
+    pub frames: Vec<Frame>,
+    pub result: Option<HumResult>,
+    /// Smoothed live resonance estimate (0–100).
+    pub live_resonance: Option<f32>,
+}
+
+/// Lip trill / siren.
+pub(crate) struct TrillState {
+    pub att: Attempt,
+    pub contour: usize,
+    pub start_midi: i32,
+    /// Frames with `t` relative to the glide's start.
+    pub frames: Vec<Frame>,
+    pub result: Option<TrillResult>,
+}
+
+/// Breathing.
+pub(crate) struct BreathState {
+    pub att: Attempt,
+    pub plan: BreathingPlan,
+    /// Frames of each cycle's exhale.
+    pub exhales: Vec<Vec<Frame>>,
+    pub result: Option<BreathingResult>,
+}
+
+/// Pitch range.
+pub(crate) struct RangeState {
+    pub att: Attempt,
+    pub tracker: RangeTracker,
+}
+
+/// Where a pitch-matching round is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MatchStep {
+    /// The reference note is playing.
+    Listen,
+    /// Sing it!
+    Sing,
+    /// Round over (`hit`), brief pause.
+    Pause { hit: bool },
+}
+
+/// Pitch-matching game.
+pub(crate) struct MatchState {
+    pub att: Attempt,
+    pub targets: Vec<i32>,
+    pub round: usize,
+    pub step: MatchStep,
+    pub step_t: f32,
+    pub tracker: Option<MatchTracker>,
+    pub status: MatchStatus,
+    pub outcomes: Vec<RoundOutcome>,
+    pub result: Option<MatchResult>,
+    pub rounds: usize,
+    pub seed: u32,
+}
+
+/// Microphone calibration.
+pub(crate) struct CalibState {
+    pub att: Attempt,
+    pub frames: Vec<Frame>,
+    pub result: Option<NoiseCalibration>,
+    pub message: Option<String>,
+}
+
+/// Fields of the profile editor.
 #[derive(Default)]
-struct ProfileForm {
+pub(crate) struct ProfileForm {
     /// `None` = creating a new profile.
-    editing: Option<i64>,
-    name: String,
-    voice_type: Option<String>,
-    notes: String,
-    error: Option<String>,
+    pub editing: Option<i64>,
+    pub name: String,
+    pub voice_type: Option<String>,
+    pub notes: String,
+    pub error: Option<String>,
 }
 
+/// Cached numbers for the home screen.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HomeData {
+    pub streaks: Streaks,
+    pub week: Vec<u32>,
+    pub weekday: u32,
+    pub hour: u32,
+    pub done_today: Vec<String>,
+    pub best: HashMap<String, f64>,
+    pub spark: HashMap<String, Vec<f64>>,
+    pub range: (Option<f64>, Option<f64>),
+}
+
+/// The Vocal Forge application: owns the database handle, the audio devices and every exercise's state, and draws the UI.
 pub struct VocalForgeApp {
-    db: Option<Db>,
-    db_location: String,
-    db_error: Option<String>,
-    users: Vec<User>,
-    current_user: Option<i64>,
-    session_id: Option<i64>,
+    pub(crate) db: Option<Db>,
+    pub(crate) db_location: String,
+    pub(crate) db_error: Option<String>,
+    pub(crate) users: Vec<User>,
+    pub(crate) current_user: Option<i64>,
+    pub(crate) session_id: Option<i64>,
 
-    screen: Screen,
+    pub(crate) screen: Screen,
 
-    input: Option<Box<dyn InputSource>>,
-    input_pending: Option<PendingMic>,
-    input_message: Option<String>,
-    scratch: Vec<f32>,
-    stall_notice: bool,
-    tracker: Option<Tracker>,
-    trace: VecDeque<Frame>,
-    latest: Option<Frame>,
+    pub(crate) input: Option<Box<dyn InputSource>>,
+    pub(crate) input_pending: Option<PendingMic>,
+    pub(crate) input_message: Option<String>,
+    pub(crate) scratch: Vec<f32>,
+    pub(crate) stall_notice: bool,
+    pub(crate) tracker: Option<Tracker>,
+    pub(crate) trace: Vec<Frame>,
+    pub(crate) latest: Option<Frame>,
+    /// Loudness gate in use by the tracker.
+    pub(crate) applied_gate: f32,
+    /// Gate for singers without a saved calibration (set by a session-only calibration).
+    pub(crate) session_gate: Option<f32>,
 
-    tone: Option<ToneOutput>,
-    tone_pending: Option<PendingTone>,
-    tone_message: Option<String>,
-    tone_volume: f32,
+    pub(crate) input_device: Option<String>,
+    pub(crate) output_device: Option<String>,
+    pub(crate) input_devices: Vec<String>,
+    pub(crate) output_devices: Vec<String>,
 
-    target_midi: i32,
-    crescendo: CrescendoState,
-    range: RangeState,
+    pub(crate) tone: Option<ToneOutput>,
+    pub(crate) tone_pending: Option<PendingTone>,
+    pub(crate) tone_message: Option<String>,
+    pub(crate) tone_volume: f32,
+    pub(crate) tone_hz: f32,
+    /// Audio-clock time at which a timed reference tone should stop.
+    pub(crate) tone_until: Option<f32>,
 
-    form: ProfileForm,
-    confirm_delete: Option<i64>,
-    history: Option<(i64, UserStats, Vec<ExerciseResult>)>,
-    status: Option<String>,
+    pub(crate) crescendo: CrescendoState,
+    pub(crate) hum: HumState,
+    pub(crate) trill: TrillState,
+    pub(crate) breath: BreathState,
+    pub(crate) range: RangeState,
+    pub(crate) matching: MatchState,
+    pub(crate) calib: CalibState,
+
+    pub(crate) form: ProfileForm,
+    pub(crate) confirm_delete: Option<i64>,
+    pub(crate) history: Option<(i64, UserStats, Vec<ExerciseResult>)>,
+    pub(crate) home: Option<(i64, HomeData)>,
+    pub(crate) status: Option<String>,
+    pub(crate) fx: Fx,
+    pub(crate) last_frame_time: f64,
+    pub(crate) tour: Option<crate::tour::Tour>,
+}
+
+fn new_crescendo(target_midi: i32) -> CrescendoState {
+    CrescendoState {
+        att: Attempt::default(),
+        target_midi,
+        secs: 8.0,
+        frames: Vec::new(),
+        result: None,
+    }
+}
+
+fn new_hum(target_midi: i32) -> HumState {
+    HumState {
+        att: Attempt::default(),
+        target_midi,
+        secs: 10.0,
+        frames: Vec::new(),
+        result: None,
+        live_resonance: None,
+    }
+}
+
+fn new_trill(start_midi: i32) -> TrillState {
+    TrillState {
+        att: Attempt::default(),
+        contour: 0,
+        start_midi,
+        frames: Vec::new(),
+        result: None,
+    }
+}
+
+fn new_breath(plan: BreathingPlan) -> BreathState {
+    BreathState {
+        att: Attempt::default(),
+        plan,
+        exhales: Vec::new(),
+        result: None,
+    }
+}
+
+fn new_range() -> RangeState {
+    RangeState {
+        att: Attempt::default(),
+        tracker: RangeTracker::default(),
+    }
+}
+
+fn new_match(rounds: usize, seed: u32) -> MatchState {
+    MatchState {
+        att: Attempt::default(),
+        targets: Vec::new(),
+        round: 0,
+        step: MatchStep::Listen,
+        step_t: 0.0,
+        tracker: None,
+        status: MatchStatus::Searching,
+        outcomes: Vec::new(),
+        result: None,
+        rounds,
+        seed,
+    }
+}
+
+fn new_calib() -> CalibState {
+    CalibState {
+        att: Attempt::default(),
+        frames: Vec::new(),
+        result: None,
+        message: None,
+    }
+}
+
+/// "Good morning" / "Good afternoon" / "Good evening" for a local hour (0–23).
+pub(crate) fn greeting(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "Still up",
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    }
+}
+
+/// Short weekday labels for the last `n` days ending today; `weekday` is today's index (0 = Monday).
+pub(crate) fn day_labels(weekday: u32, n: usize) -> Vec<&'static str> {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    (0..n)
+        .map(|i| {
+            let back = (n - 1 - i) as u32;
+            NAMES[((weekday % 7) + 7 - back % 7) as usize % 7]
+        })
+        .collect()
 }
 
 impl VocalForgeApp {
+    /// A new app: opens the database and starts opening the microphone.
     pub fn new() -> Self {
         let (db, db_location, db_error) = open_db();
+        let mut app = Self::with_db(db, db_location, db_error);
+        app.load_settings();
+        app.open_mic();
+        app
+    }
+
+    /// An app with no audio devices attached (tests, tours): everything is driven by
+    /// feeding frames in.
+    pub(crate) fn with_db(db: Option<Db>, db_location: String, db_error: Option<String>) -> Self {
+        let default_target = default_target_midi(None);
         let mut app = Self {
             db,
             db_location,
@@ -126,46 +383,80 @@ impl VocalForgeApp {
             users: Vec::new(),
             current_user: None,
             session_id: None,
-            screen: Screen::Menu,
+            screen: Screen::Home,
             input: None,
             input_pending: None,
             input_message: None,
             scratch: Vec::new(),
             stall_notice: false,
             tracker: None,
-            trace: VecDeque::new(),
+            trace: Vec::new(),
             latest: None,
+            applied_gate: DEFAULT_GATE_DB,
+            session_gate: None,
+            input_device: None,
+            output_device: None,
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
             tone: None,
             tone_pending: None,
             tone_message: None,
             tone_volume: 0.25,
-            target_midi: default_target_midi(None),
-            crescendo: CrescendoState {
-                duration_secs: 8.0,
-                ..Default::default()
-            },
-            range: RangeState::default(),
+            tone_hz: midi_to_hz(default_target as f32),
+            tone_until: None,
+            crescendo: new_crescendo(default_target),
+            hum: new_hum(default_target),
+            trill: new_trill(default_target - 3),
+            breath: new_breath(BreathingPlan::default()),
+            range: new_range(),
+            matching: new_match(MATCH_ROUNDS, 1),
+            calib: new_calib(),
             form: ProfileForm::default(),
             confirm_delete: None,
             history: None,
+            home: None,
             status: None,
+            fx: Fx::default(),
+            last_frame_time: 0.0,
+            tour: None,
         };
         app.reload_users();
-        let last = app
-            .db
-            .as_ref()
-            .and_then(|db| db.last_active_user_id().ok().flatten())
-            .or_else(|| (app.users.len() == 1).then(|| app.users[0].id));
-        if let Some(id) = last {
-            app.select_user(Some(id));
+        match app.users.len() {
+            0 | 1 => {
+                if let Some(u) = app.users.first() {
+                    let id = u.id;
+                    app.select_user(Some(id));
+                } else {
+                    app.screen = Screen::Welcome;
+                }
+            }
+            _ => app.screen = Screen::Welcome,
         }
-        app.open_mic();
         app
+    }
+
+    fn load_settings(&mut self) {
+        let Some(db) = &self.db else { return };
+        self.input_device = db.get_setting("input_device").ok().flatten();
+        self.output_device = db.get_setting("output_device").ok().flatten();
+        if let Ok(Some(v)) = db.get_setting("tone_volume")
+            && let Ok(v) = v.parse::<f32>()
+        {
+            self.tone_volume = v.clamp(0.0, 0.6);
+        }
+    }
+
+    pub(crate) fn save_setting(&mut self, key: &str, value: Option<&str>) {
+        if let Some(db) = &self.db
+            && let Err(e) = db.set_setting(key, value)
+        {
+            self.status = Some(format!("Could not save a setting: {e:#}"));
+        }
     }
 
     // ---- data ------------------------------------------------------------
 
-    fn reload_users(&mut self) {
+    pub(crate) fn reload_users(&mut self) {
         if let Some(db) = &self.db {
             match db.list_users() {
                 Ok(u) => self.users = u,
@@ -174,7 +465,7 @@ impl VocalForgeApp {
         }
     }
 
-    fn user(&self) -> Option<&User> {
+    pub(crate) fn user(&self) -> Option<&User> {
         self.current_user
             .and_then(|id| self.users.iter().find(|u| u.id == id))
     }
@@ -189,7 +480,7 @@ impl VocalForgeApp {
     }
 
     /// Switch the active profile, closing the previous practice session.
-    fn select_user(&mut self, id: Option<i64>) {
+    pub(crate) fn select_user(&mut self, id: Option<i64>) {
         if id == self.current_user && self.session_id.is_some() {
             return;
         }
@@ -198,23 +489,28 @@ impl VocalForgeApp {
         self.cancel_attempts();
         self.current_user = id;
         self.history = None;
+        self.home = None;
         if let (Some(db), Some(uid)) = (&self.db, id) {
             match db.start_session(uid) {
                 Ok(s) => self.session_id = Some(s.id),
                 Err(e) => self.status = Some(format!("Could not start a session: {e:#}")),
             }
-            let vt = self.user().and_then(|u| u.voice_type.clone());
-            self.target_midi = default_target_midi(vt.as_deref());
         }
+        let vt = self.user().and_then(|u| u.voice_type.clone());
+        let base = default_target_midi(vt.as_deref());
+        self.crescendo.target_midi = base;
+        self.hum.target_midi = base;
+        self.trill.start_midi = base - 3;
+        self.apply_gate();
     }
 
-    fn record(&mut self, result: NewResult) -> Result<i64, String> {
+    /// Persist one result for the current singer and refresh derived views.
+    pub(crate) fn record(&mut self, result: NewResult) -> Result<i64, String> {
         let db = self.db.as_ref().ok_or("No database available.")?;
-        if self.current_user.is_none() {
-            return Err("Create or pick a profile to save results.".into());
-        }
+        let Some(uid) = self.current_user else {
+            return Err("Pick or create a profile to save results.".into());
+        };
         if self.session_id.is_none() {
-            let uid = self.current_user.expect("checked above");
             self.session_id = Some(db.start_session(uid).map_err(|e| format!("{e:#}"))?.id);
         }
         let sid = self.session_id.expect("set above");
@@ -222,29 +518,68 @@ impl VocalForgeApp {
             .record_result(sid, &result)
             .map_err(|e| format!("{e:#}"))?;
         self.history = None;
+        self.home = None;
         Ok(r.id)
+    }
+
+    /// Record `result`, returning what to store on the attempt.
+    fn store(&mut self, result: NewResult) -> (Option<i64>, Option<String>) {
+        match self.record(result) {
+            Ok(id) => (Some(id), None),
+            Err(e) => (None, Some(e)),
+        }
+    }
+
+    /// Home-screen numbers for the active singer (loaded on demand, cached).
+    pub(crate) fn home_data(&mut self) -> Option<HomeData> {
+        let uid = self.current_user?;
+        if let Some((id, d)) = &self.home
+            && *id == uid
+        {
+            return Some(d.clone());
+        }
+        let db = self.db.as_ref()?;
+        let mut d = HomeData::default();
+        match db.local_clock() {
+            Ok((h, wd)) => {
+                d.hour = h;
+                d.weekday = wd;
+            }
+            Err(e) => self.status = Some(format!("Clock query failed: {e:#}")),
+        }
+        d.streaks = db.streaks(uid).unwrap_or_default();
+        d.week = db.activity(uid, 7).unwrap_or_else(|_| vec![0; 7]);
+        d.done_today = db.completed_today(uid).unwrap_or_default();
+        d.best = db.best_scores(uid).unwrap_or_default();
+        d.range = db.range_bounds(uid).unwrap_or((None, None));
+        for k in ExerciseKind::ALL {
+            let h = db.score_history(uid, k.id(), 12).unwrap_or_default();
+            d.spark.insert(k.id().to_owned(), h);
+        }
+        self.home = Some((uid, d.clone()));
+        Some(d)
     }
 
     // ---- audio -----------------------------------------------------------
 
-    /// Begin opening the default microphone on its own thread (never blocks the UI).
-    fn open_mic(&mut self) {
+    /// Begin opening the chosen microphone on its own thread (never blocks the UI).
+    pub(crate) fn open_mic(&mut self) {
         self.input = None;
         self.input_message = None;
         self.stall_notice = false;
         self.input_pending = None;
-        match PendingMic::start(None) {
+        match PendingMic::start(self.input_device.clone()) {
             Ok(p) => self.input_pending = Some(p),
             Err(e) => self.input_message = Some(e),
         }
         self.reset_tracking();
     }
 
-    fn use_demo_input(&mut self) {
+    pub(crate) fn use_demo_input(&mut self) {
         self.input_pending = None;
         self.input_message = None;
         self.input = Some(Box::new(DemoInput::start(midi_to_hz(
-            self.target_midi as f32,
+            self.hum.target_midi as f32,
         ))));
         self.reset_tracking();
     }
@@ -253,12 +588,33 @@ impl VocalForgeApp {
         self.tracker = None;
         self.trace.clear();
         self.latest = None;
-        self.crescendo.recording = false;
-        self.range.recording = false;
+        self.cancel_attempts();
     }
 
-    fn is_demo(&self) -> bool {
+    pub(crate) fn is_demo(&self) -> bool {
         self.input.as_ref().is_some_and(|i| i.is_demo())
+    }
+
+    pub(crate) fn refresh_devices(&mut self) {
+        self.input_devices = list_input_devices();
+        self.output_devices = list_output_devices();
+    }
+
+    /// The loudness gate in effect: the singer's calibration, else a session one, else the default.
+    pub(crate) fn gate_db(&self) -> f32 {
+        self.user()
+            .and_then(|u| u.gate_db)
+            .map(|g| g as f32)
+            .or(self.session_gate)
+            .unwrap_or(DEFAULT_GATE_DB)
+    }
+
+    fn apply_gate(&mut self) {
+        let g = self.gate_db();
+        if let Some(t) = &mut self.tracker {
+            t.set_gate_db(g);
+        }
+        self.applied_gate = g;
     }
 
     /// Finish any microphone / tone output that was opening in the background.
@@ -269,7 +625,20 @@ impl VocalForgeApp {
             self.input_pending = None;
             match result {
                 Ok(m) => self.input = Some(Box::new(m)),
-                Err(e) => self.input_message = Some(e),
+                Err(e) => {
+                    // A saved device that has gone away shouldn't leave the app mute.
+                    if self.input_device.is_some() {
+                        self.input_message = Some(format!(
+                            "Saved microphone unavailable ({e}); using the system default."
+                        ));
+                        self.input_device = None;
+                        if let Ok(p) = PendingMic::start(None) {
+                            self.input_pending = Some(p);
+                        }
+                    } else {
+                        self.input_message = Some(e);
+                    }
+                }
             }
         }
         if let Some(p) = &mut self.tone_pending
@@ -278,7 +647,7 @@ impl VocalForgeApp {
             self.tone_pending = None;
             match result {
                 Ok(t) => {
-                    t.set_hz(midi_to_hz(self.target_midi as f32));
+                    t.set_hz(self.tone_hz);
                     t.set_volume(self.tone_volume);
                     self.tone = Some(t);
                     self.tone_message = None;
@@ -295,8 +664,11 @@ impl VocalForgeApp {
     }
 
     /// Pull new audio, run the tracker, and route frames to the active exercise.
-    fn pump_audio(&mut self) {
+    pub(crate) fn pump_audio(&mut self) {
         self.poll_devices();
+        if self.gate_db() != self.applied_gate {
+            self.apply_gate();
+        }
         let Some(input) = &self.input else { return };
         if let Some(err) = input.error() {
             self.input_message = Some(format!("Microphone stopped: {err}"));
@@ -315,7 +687,6 @@ impl VocalForgeApp {
                 self.input_message = None;
             }
         }
-        input.set_demo_hz(midi_to_hz(self.target_midi as f32));
         self.scratch.clear();
         input.drain_into(&mut self.scratch);
         let sr = input.sample_rate();
@@ -324,62 +695,100 @@ impl VocalForgeApp {
             .as_ref()
             .is_none_or(|t| t.sample_rate() != sr.max(8_000))
         {
-            self.tracker = Some(Tracker::new(sr));
+            let mut t = Tracker::new(sr);
+            t.set_gate_db(self.applied_gate);
+            self.tracker = Some(t);
         }
         let samples = std::mem::take(&mut self.scratch);
         let frames = self.tracker.as_mut().expect("set above").push(&samples);
         self.scratch = samples;
         for f in frames {
-            self.trace.push_back(f);
-            if self.crescendo.recording {
-                self.crescendo.frames.push(f);
-            }
-            if self.range.recording {
-                self.range.tracker.push(&f);
-            }
-            self.latest = Some(f);
+            self.ingest(f);
         }
         if let Some(now) = self.latest.map(|f| f.t) {
-            while self.trace.front().is_some_and(|f| now - f.t > TRACE_SECS) {
-                self.trace.pop_front();
-            }
-            if self.crescendo.recording
-                && now - self.crescendo.start_t >= self.crescendo.duration_secs
-            {
-                self.finish_crescendo();
-            }
+            self.trim_trace(now);
+            self.tick(now);
+            self.drive_demo(now);
         }
     }
 
+    /// Accept one analysis frame: show it and hand it to the active exercise.
+    pub(crate) fn ingest(&mut self, f: Frame) {
+        self.trace.push(f);
+        self.latest = Some(f);
+        self.route_frame(f);
+    }
+
+    pub(crate) fn trim_trace(&mut self, now: f32) {
+        let cut = self.trace.partition_point(|f| now - f.t > TRACE_SECS);
+        if cut > 256 {
+            self.trace.drain(..cut);
+        }
+    }
+
+    // ---- navigation ------------------------------------------------------
+
     /// Navigate, abandoning any attempt in progress and silencing the tone, so
     /// nothing keeps recording (or saving) behind another screen.
-    fn set_screen(&mut self, screen: Screen) {
+    pub(crate) fn set_screen(&mut self, screen: Screen) {
         if screen != self.screen {
             self.cancel_attempts();
-            self.set_tone(false);
+            self.set_tone(false, self.tone_hz);
             self.screen = screen;
+            if screen == Screen::Settings {
+                self.refresh_devices();
+            }
         }
     }
 
     /// Drop in-flight recordings and stale results (without saving).
-    fn cancel_attempts(&mut self) {
-        let duration = self.crescendo.duration_secs;
+    pub(crate) fn cancel_attempts(&mut self) {
         self.crescendo = CrescendoState {
-            duration_secs: duration,
-            ..Default::default()
+            att: Attempt::default(),
+            frames: Vec::new(),
+            result: None,
+            ..self.crescendo
         };
-        self.range = RangeState::default();
+        self.hum = HumState {
+            att: Attempt::default(),
+            frames: Vec::new(),
+            result: None,
+            live_resonance: None,
+            ..self.hum
+        };
+        self.trill = TrillState {
+            att: Attempt::default(),
+            frames: Vec::new(),
+            result: None,
+            ..self.trill
+        };
+        self.breath = BreathState {
+            att: Attempt::default(),
+            exhales: Vec::new(),
+            result: None,
+            plan: self.breath.plan,
+        };
+        self.range = new_range();
+        self.matching = new_match(self.matching.rounds, self.matching.seed);
+        self.calib = new_calib();
+        self.tone_until = None;
     }
 
-    fn now(&self) -> f32 {
+    /// The audio clock (seconds), or 0 before any audio arrived.
+    pub(crate) fn now(&self) -> f32 {
         self.latest.map_or(0.0, |f| f.t)
     }
 
-    fn set_tone(&mut self, on: bool) {
-        let hz = midi_to_hz(self.target_midi as f32);
+    /// Whether timed attempts can start (audio is flowing).
+    pub(crate) fn can_start(&self) -> bool {
+        self.input.is_some() && self.latest.is_some()
+    }
+
+    pub(crate) fn set_tone(&mut self, on: bool, hz: f32) {
+        self.tone_hz = hz;
         if on && self.tone.is_none() && self.tone_pending.is_none() {
             self.tone_message = None;
-            match PendingTone::start(None) {
+            match PendingTone::start(self.output_device.clone()) {
                 Ok(p) => self.tone_pending = Some(p),
                 Err(e) => self.tone_message = Some(e),
             }
@@ -392,45 +801,219 @@ impl VocalForgeApp {
             t.set_volume(self.tone_volume);
             t.set_playing(on);
         }
+        if !on {
+            self.tone_until = None;
+        }
     }
 
-    fn tone_playing(&self) -> bool {
+    pub(crate) fn tone_playing(&self) -> bool {
         self.tone.as_ref().is_some_and(|t| t.is_playing()) || self.tone_pending.is_some()
     }
 
-    // ---- exercises -------------------------------------------------------
+    // ---- frame routing ---------------------------------------------------
 
-    fn start_crescendo(&mut self) {
-        if let Some(i) = &self.input {
-            i.restart_demo(self.crescendo.duration_secs);
+    /// Hand a frame to whichever exercise is recording on the current screen.
+    pub(crate) fn route_frame(&mut self, f: Frame) {
+        match self.screen {
+            Screen::Exercise(ExerciseKind::Crescendo)
+                if self.crescendo.att.phase == Phase::Running =>
+            {
+                self.crescendo.frames.push(f);
+            }
+            Screen::Exercise(ExerciseKind::Humming) => {
+                if let Some(r) = f.resonance() {
+                    let prev = self.hum.live_resonance.unwrap_or(r);
+                    self.hum.live_resonance = Some(prev + 0.08 * (r - prev));
+                } else if f.hz.is_none() {
+                    // Fade the meter while nothing is voiced.
+                    self.hum.live_resonance = self
+                        .hum
+                        .live_resonance
+                        .map(|v| v * 0.97)
+                        .filter(|v| *v > 1.0);
+                }
+                if self.hum.att.phase == Phase::Running {
+                    self.hum.frames.push(f);
+                }
+            }
+            Screen::Exercise(ExerciseKind::LipTrill) if self.trill.att.phase == Phase::Running => {
+                let rel = self.trill.att.elapsed(f.t);
+                self.trill.frames.push(Frame { t: rel, ..f });
+            }
+            Screen::Exercise(ExerciseKind::Breathing)
+                if self.breath.att.phase == Phase::Running =>
+            {
+                let rel = self.breath.att.elapsed(f.t);
+                if let Some(s) = self.breath.plan.state_at(rel)
+                    && s.phase == crate::scoring::BreathPhase::Exhale
+                {
+                    let c = s.cycle as usize;
+                    if self.breath.exhales.len() <= c {
+                        self.breath.exhales.resize_with(c + 1, Vec::new);
+                    }
+                    self.breath.exhales[c].push(f);
+                }
+            }
+            Screen::Exercise(ExerciseKind::PitchRange)
+                if self.range.att.phase == Phase::Running =>
+            {
+                self.range.tracker.push(&f);
+            }
+            Screen::Exercise(ExerciseKind::PitchMatch) => {
+                if self.matching.step == MatchStep::Sing
+                    && self.matching.att.phase == Phase::Running
+                    && let Some(t) = &mut self.matching.tracker
+                {
+                    self.matching.status = t.push(&f);
+                }
+            }
+            Screen::Settings if self.calib.att.phase == Phase::Running => {
+                self.calib.frames.push(f);
+            }
+            _ => {}
         }
-        let target_midi = self.target_midi;
-        let c = &mut self.crescendo;
-        c.target_midi = target_midi;
-        c.recording = true;
-        c.start_t = self.latest.map_or(0.0, |f| f.t);
-        c.frames.clear();
-        c.result = None;
-        c.saved_id = None;
-        c.message = None;
     }
 
-    fn finish_crescendo(&mut self) {
-        self.crescendo.recording = false;
-        let target = midi_to_hz(self.target_midi as f32);
-        let result =
-            analyze_crescendo(&self.crescendo.frames, target, self.crescendo.duration_secs);
-        self.crescendo.result = result;
-        if self.crescendo.result.is_none() {
-            self.crescendo.message =
-                Some("No voiced sound was detected. Check the input level and try again.".into());
+    // ---- time-driven transitions ------------------------------------------
+
+    /// Advance count-ins, timers and round changes; called once per pump with the audio clock.
+    pub(crate) fn tick(&mut self, now: f32) {
+        if let Some(until) = self.tone_until
+            && now >= until
+        {
+            self.set_tone(false, self.tone_hz);
+        }
+        match self.screen {
+            Screen::Exercise(ExerciseKind::Crescendo) => {
+                if self.crescendo.att.advance(now)
+                    && let Some(i) = &self.input
+                {
+                    i.restart_demo(self.crescendo.secs);
+                }
+                if self.crescendo.att.phase == Phase::Running
+                    && self.crescendo.att.elapsed(now) >= self.crescendo.secs
+                {
+                    self.finish_crescendo(now);
+                }
+            }
+            Screen::Exercise(ExerciseKind::Humming) => {
+                self.hum.att.advance(now);
+                if self.hum.att.phase == Phase::Running
+                    && self.hum.att.elapsed(now) >= self.hum.secs
+                {
+                    self.finish_hum();
+                }
+            }
+            Screen::Exercise(ExerciseKind::LipTrill) => {
+                self.trill.att.advance(now);
+                let secs = CONTOURS[self.trill.contour].secs;
+                if self.trill.att.phase == Phase::Running && self.trill.att.elapsed(now) >= secs {
+                    self.finish_trill();
+                }
+            }
+            Screen::Exercise(ExerciseKind::Breathing) => {
+                self.breath.att.advance(now);
+                if self.breath.att.phase == Phase::Running
+                    && self
+                        .breath
+                        .plan
+                        .state_at(self.breath.att.elapsed(now))
+                        .is_none()
+                {
+                    self.finish_breathing(true);
+                }
+            }
+            Screen::Exercise(ExerciseKind::PitchMatch) => self.tick_match(now),
+            Screen::Settings => {
+                self.calib.att.advance(now);
+                if self.calib.att.phase == Phase::Running
+                    && self.calib.att.elapsed(now) >= CALIB_SECS
+                {
+                    self.finish_calibration();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Make the demo voice behave like a singer doing the current exercise.
+    fn drive_demo(&self, now: f32) {
+        let Some(input) = self.input.as_ref().filter(|i| i.is_demo()) else {
             return;
-        }
-        self.save_crescendo();
+        };
+        let (mode, gate, hz) = match self.screen {
+            Screen::Exercise(ExerciseKind::Crescendo) => (
+                DemoMode::Swell,
+                true,
+                midi_to_hz(self.crescendo.target_midi as f32),
+            ),
+            Screen::Exercise(ExerciseKind::Humming) => (
+                DemoMode::Steady,
+                self.hum.att.phase == Phase::Running,
+                midi_to_hz(self.hum.target_midi as f32),
+            ),
+            Screen::Exercise(ExerciseKind::LipTrill) => {
+                let c = &CONTOURS[self.trill.contour];
+                let start = midi_to_hz(self.trill.start_midi as f32);
+                let running = self.trill.att.phase == Phase::Running;
+                // Follow the contour a tenth of a second late, like a real singer.
+                let frac = ((self.trill.att.elapsed(now) - 0.12) / c.secs).clamp(0.0, 1.0);
+                (DemoMode::Steady, running, c.hz_at(start, frac))
+            }
+            Screen::Exercise(ExerciseKind::Breathing) => {
+                let rel = self.breath.att.elapsed(now);
+                let hissing = self.breath.att.phase == Phase::Running
+                    && self.breath.plan.state_at(rel).is_some_and(|s| {
+                        s.phase == crate::scoring::BreathPhase::Exhale
+                            && (0.04..0.9).contains(&s.progress)
+                    });
+                (DemoMode::Hiss, hissing, 220.0)
+            }
+            Screen::Exercise(ExerciseKind::PitchRange) => {
+                const STAIRS: [i32; 12] = [57, 53, 48, 45, 50, 57, 64, 69, 74, 77, 72, 60];
+                let step = (self.range.att.elapsed(now) / 0.7).max(0.0) as usize;
+                let midi = STAIRS[step.min(STAIRS.len() - 1)];
+                (
+                    DemoMode::Steady,
+                    self.range.att.phase == Phase::Running && step < STAIRS.len(),
+                    midi_to_hz(midi as f32),
+                )
+            }
+            Screen::Exercise(ExerciseKind::PitchMatch) => {
+                let target = self
+                    .matching
+                    .targets
+                    .get(self.matching.round)
+                    .copied()
+                    .unwrap_or(57);
+                let since = now - self.matching.step_t;
+                let singing = self.matching.step == MatchStep::Sing && since > 0.5;
+                // Slide in from 4 semitones away, as people do.
+                let k = ((since - 0.5) / 0.7).clamp(0.0, 1.0);
+                let off = 4.0 * (1.0 - k) * (1.0 - k);
+                (DemoMode::Steady, singing, midi_to_hz(target as f32 + off))
+            }
+            _ => (DemoMode::Steady, false, 220.0),
+        };
+        input.demo_control(mode, gate);
+        input.set_demo_hz(hz);
     }
 
-    fn save_crescendo(&mut self) {
-        let Some(r) = self.crescendo.result.clone() else {
+    // ---- exercises: crescendo ----------------------------------------------
+
+    pub(crate) fn start_crescendo(&mut self) {
+        let now = self.now();
+        let (target, secs) = (self.crescendo.target_midi, self.crescendo.secs);
+        self.crescendo = new_crescendo(target);
+        self.crescendo.secs = secs;
+        self.crescendo.att.begin(now, COUNT_IN_SECS);
+    }
+
+    fn finish_crescendo(&mut self, _now: f32) {
+        self.crescendo.att.phase = Phase::Done;
+        let hz = midi_to_hz(self.crescendo.target_midi as f32);
+        let Some(r) = analyze_crescendo(&self.crescendo.frames, hz, self.crescendo.secs) else {
+            self.crescendo.att.message = Some("No voiced sound was detected, so there is nothing to score. Try again a little louder or closer to the mic.".into());
             return;
         };
         let new = NewResult {
@@ -442,42 +1025,164 @@ impl VocalForgeApp {
             metrics: json!({
                 "target_midi": self.crescendo.target_midi,
                 "target_note": midi_name(self.crescendo.target_midi),
-                "planned_secs": self.crescendo.duration_secs,
+                "planned_secs": self.crescendo.secs,
                 "demo_input": self.is_demo(),
                 "result": r,
                 "overall_score": r.overall_score,
             }),
         };
-        match self.record(new) {
-            Ok(id) => {
-                self.crescendo.saved_id = Some(id);
-                self.crescendo.message = None;
-            }
-            Err(e) => self.crescendo.message = Some(e),
+        self.celebrate(r.overall_score);
+        self.crescendo.result = Some(r);
+        let (id, msg) = self.store(new);
+        self.crescendo.att.saved_id = id;
+        self.crescendo.att.message = msg;
+    }
+
+    /// Stop an attempt early and score what was recorded.
+    pub(crate) fn stop_crescendo(&mut self) {
+        if self.crescendo.att.phase == Phase::Running {
+            self.finish_crescendo(self.now());
+        } else {
+            self.cancel_attempts();
         }
     }
 
-    fn start_range(&mut self) {
-        self.range = RangeState {
-            recording: true,
-            start_t: self.now(),
-            ..Default::default()
-        };
+    // ---- humming ---------------------------------------------------------------
+
+    pub(crate) fn start_hum(&mut self) {
+        let now = self.now();
+        let (target, secs) = (self.hum.target_midi, self.hum.secs);
+        self.hum = new_hum(target);
+        self.hum.secs = secs;
+        self.hum.att.begin(now, COUNT_IN_SECS);
     }
 
-    fn finish_range(&mut self) {
-        self.range.recording = false;
-        self.range.finished = true;
-        if self.range.tracker.lowest_hz.is_none() {
-            self.range.message = Some("No held notes detected yet; nothing to save.".into());
+    pub(crate) fn finish_hum(&mut self) {
+        self.hum.att.phase = Phase::Done;
+        let hz = midi_to_hz(self.hum.target_midi as f32);
+        let Some(r) = analyze_hum(&self.hum.frames, hz, self.hum.secs) else {
+            self.hum.att.message = Some("No steady hum was detected, so there is nothing to score. Try humming a little louder.".into());
+            return;
+        };
+        let new = NewResult {
+            kind: ExerciseKind::Humming.id().into(),
+            lowest_hz: Some(r.hold.lowest_hz as f64),
+            highest_hz: Some(r.hold.highest_hz as f64),
+            resonance_score: r.resonance_score.map(f64::from),
+            completed: r.completed,
+            metrics: json!({
+                "target_midi": self.hum.target_midi,
+                "target_note": midi_name(self.hum.target_midi),
+                "planned_secs": self.hum.secs,
+                "demo_input": self.is_demo(),
+                "result": r,
+                "overall_score": r.overall_score,
+            }),
+        };
+        self.celebrate(r.overall_score);
+        self.hum.result = Some(r);
+        let (id, msg) = self.store(new);
+        self.hum.att.saved_id = id;
+        self.hum.att.message = msg;
+    }
+
+    // ---- lip trill ---------------------------------------------------------------
+
+    pub(crate) fn start_trill(&mut self) {
+        let now = self.now();
+        let (c, s) = (self.trill.contour, self.trill.start_midi);
+        self.trill = new_trill(s);
+        self.trill.contour = c;
+        self.trill.att.begin(now, COUNT_IN_SECS);
+    }
+
+    pub(crate) fn finish_trill(&mut self) {
+        self.trill.att.phase = Phase::Done;
+        let contour = &CONTOURS[self.trill.contour];
+        let start_hz = midi_to_hz(self.trill.start_midi as f32);
+        let Some(r) = analyze_trill(&self.trill.frames, start_hz, contour, contour.secs) else {
+            self.trill.att.message = Some("No pitched sound was detected, so there is nothing to score. Keep the lips buzzing and the voice on.".into());
+            return;
+        };
+        let new = NewResult {
+            kind: ExerciseKind::LipTrill.id().into(),
+            lowest_hz: Some(r.lowest_hz as f64),
+            highest_hz: Some(r.highest_hz as f64),
+            resonance_score: None,
+            completed: r.completed,
+            metrics: json!({
+                "contour": contour.name,
+                "start_midi": self.trill.start_midi,
+                "start_note": midi_name(self.trill.start_midi),
+                "demo_input": self.is_demo(),
+                "result": r,
+                "overall_score": r.overall_score,
+            }),
+        };
+        self.celebrate(r.overall_score);
+        self.trill.result = Some(r);
+        let (id, msg) = self.store(new);
+        self.trill.att.saved_id = id;
+        self.trill.att.message = msg;
+    }
+
+    // ---- breathing ---------------------------------------------------------------
+
+    pub(crate) fn start_breathing(&mut self) {
+        let now = self.now();
+        let plan = self.breath.plan;
+        self.breath = new_breath(plan);
+        self.breath.exhales = vec![Vec::new(); plan.cycles as usize];
+        self.breath.att.begin(now, COUNT_IN_SECS);
+    }
+
+    pub(crate) fn finish_breathing(&mut self, completed_all: bool) {
+        self.breath.att.phase = Phase::Done;
+        let plan = self.breath.plan;
+        let mut exhales = self.breath.exhales.clone();
+        exhales.resize_with(plan.cycles as usize, Vec::new);
+        let mut r = analyze_breathing(&exhales, plan, self.gate_db());
+        if !completed_all {
+            r.completed = false;
+        }
+        if r.longest_secs <= 0.0 {
+            self.breath.att.message = Some("No hissed breath was heard. Try an 'sss' a little closer to the mic, or recalibrate in Settings.".into());
             return;
         }
-        self.save_range();
+        let new = NewResult {
+            kind: ExerciseKind::Breathing.id().into(),
+            lowest_hz: None,
+            highest_hz: None,
+            resonance_score: None,
+            completed: r.completed,
+            metrics: json!({
+                "demo_input": self.is_demo(),
+                "result": r,
+                "overall_score": r.overall_score,
+            }),
+        };
+        self.celebrate(r.overall_score);
+        self.breath.result = Some(r);
+        let (id, msg) = self.store(new);
+        self.breath.att.saved_id = id;
+        self.breath.att.message = msg;
     }
 
-    fn save_range(&mut self) {
+    // ---- pitch range ---------------------------------------------------------------
+
+    pub(crate) fn start_range(&mut self) {
+        let now = self.now();
+        self.range = new_range();
+        // No count-in: the exploration is free-form.
+        self.range.att.begin(now, 0.0);
+        self.range.att.phase = Phase::Running;
+    }
+
+    pub(crate) fn finish_range(&mut self) {
+        self.range.att.phase = Phase::Done;
         let t = &self.range.tracker;
         let (Some(lo), Some(hi)) = (t.lowest_hz, t.highest_hz) else {
+            self.range.att.message = Some("No held notes were detected; nothing to save.".into());
             return;
         };
         let span = t.span_semitones().unwrap_or(0.0);
@@ -488,19 +1193,216 @@ impl VocalForgeApp {
             resonance_score: None,
             completed: span >= 1.0,
             metrics: json!({
-                "lowest_note": NoteReading::from_hz(lo).map(|n| n.label()),
-                "highest_note": NoteReading::from_hz(hi).map(|n| n.label()),
+                "lowest_note": crate::notes::NoteReading::from_hz(lo).map(|n| n.label()),
+                "highest_note": crate::notes::NoteReading::from_hz(hi).map(|n| n.label()),
                 "span_semitones": span,
-                "duration_secs": self.now() - self.range.start_t,
+                "duration_secs": self.now() - self.range.att.t_start,
                 "demo_input": self.is_demo(),
             }),
         };
-        match self.record(new) {
-            Ok(id) => {
-                self.range.saved_id = Some(id);
-                self.range.message = None;
+        if span >= 12.0 {
+            self.fx.confetti_requested = true;
+        }
+        let (id, msg) = self.store(new);
+        self.range.att.saved_id = id;
+        self.range.att.message = msg;
+    }
+
+    // ---- pitch match ---------------------------------------------------------------
+
+    pub(crate) fn start_match(&mut self) {
+        let now = self.now();
+        // The pool follows the singer: around their voice type, or their measured range.
+        let (lo, hi) = self.match_pool();
+        let seed = (now.to_bits() ^ self.matching.seed.wrapping_mul(2_654_435_761)).wrapping_add(7);
+        let rounds = self.matching.rounds;
+        self.matching = new_match(rounds, seed);
+        self.matching.targets = pick_match_targets(seed, lo, hi, rounds);
+        self.matching.att.begin(now, 1.2);
+        self.matching.step_t = self.matching.att.t_start;
+    }
+
+    /// MIDI pool for matching targets.
+    pub(crate) fn match_pool(&self) -> (i32, i32) {
+        let base = self.crescendo.target_midi;
+        let measured = self.home.as_ref().and_then(|(_, d)| match d.range {
+            (Some(lo), Some(hi)) if hi > lo => Some((
+                hz_to_midi(lo as f32).ceil() as i32 + 1,
+                hz_to_midi(hi as f32).floor() as i32 - 1,
+            )),
+            _ => None,
+        });
+        match measured {
+            Some((lo, hi)) if hi - lo >= 5 => (lo, hi),
+            _ => (base - 4, base + 7),
+        }
+    }
+
+    fn begin_round(&mut self, now: f32) {
+        self.matching.step = MatchStep::Listen;
+        self.matching.step_t = now;
+        self.matching.tracker = None;
+        self.matching.status = MatchStatus::Searching;
+        if let Some(&t) = self.matching.targets.get(self.matching.round) {
+            self.set_tone(true, midi_to_hz(t as f32));
+            self.tone_until = Some(now + MATCH_LISTEN_SECS - 0.1);
+        }
+    }
+
+    /// Replay the reference note of the current round.
+    pub(crate) fn replay_match_tone(&mut self) {
+        if let Some(&t) = self.matching.targets.get(self.matching.round) {
+            let until = self.now() + 1.2;
+            self.set_tone(true, midi_to_hz(t as f32));
+            self.tone_until = Some(until);
+        }
+    }
+
+    fn tick_match(&mut self, now: f32) {
+        if self.matching.att.phase == Phase::CountIn && self.matching.att.advance(now) {
+            self.begin_round(now);
+            return;
+        }
+        if self.matching.att.phase != Phase::Running {
+            return;
+        }
+        let since = now - self.matching.step_t;
+        match self.matching.step {
+            MatchStep::Listen if since >= MATCH_LISTEN_SECS => {
+                let hz = midi_to_hz(self.matching.targets[self.matching.round] as f32);
+                self.matching.tracker = Some(MatchTracker::new(
+                    hz,
+                    MATCH_TOLERANCE_CENTS,
+                    MATCH_HOLD_SECS,
+                    true,
+                ));
+                self.matching.step = MatchStep::Sing;
+                self.matching.step_t = now;
             }
-            Err(e) => self.range.message = Some(e),
+            MatchStep::Sing => {
+                let hit = self.matching.tracker.as_ref().is_some_and(|t| t.is_hit());
+                if hit || since >= MATCH_SING_SECS {
+                    if let Some(t) = &self.matching.tracker {
+                        self.matching.outcomes.push(t.outcome());
+                    }
+                    if hit {
+                        self.fx.ripple_requested = Some(theme::GOLD);
+                        if self.matching.round + 1 == self.matching.rounds {
+                            self.fx.confetti_requested = true;
+                        }
+                    }
+                    self.matching.step = MatchStep::Pause { hit };
+                    self.matching.step_t = now;
+                }
+            }
+            MatchStep::Pause { .. } if since >= MATCH_PAUSE_SECS => {
+                if self.matching.round + 1 >= self.matching.rounds {
+                    self.finish_match();
+                } else {
+                    self.matching.round += 1;
+                    self.begin_round(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish_match(&mut self) {
+        self.matching.att.phase = Phase::Done;
+        self.set_tone(false, self.tone_hz);
+        let Some(r) = analyze_match(&self.matching.outcomes) else {
+            self.matching.att.message = Some("The game ended before any round finished.".into());
+            return;
+        };
+        let notes: Vec<String> = self
+            .matching
+            .targets
+            .iter()
+            .map(|m| midi_name(*m))
+            .collect();
+        let new = NewResult {
+            kind: ExerciseKind::PitchMatch.id().into(),
+            lowest_hz: None,
+            highest_hz: None,
+            resonance_score: None,
+            completed: r.completed,
+            metrics: json!({
+                "targets": notes,
+                "demo_input": self.is_demo(),
+                "result": r,
+                "overall_score": r.overall_score,
+            }),
+        };
+        self.celebrate(r.overall_score);
+        self.matching.result = Some(r);
+        let (id, msg) = self.store(new);
+        self.matching.att.saved_id = id;
+        self.matching.att.message = msg;
+    }
+
+    // ---- calibration ---------------------------------------------------------------
+
+    pub(crate) fn start_calibration(&mut self) {
+        let now = self.now();
+        self.calib = new_calib();
+        self.calib.att.begin(now, 1.0);
+    }
+
+    fn finish_calibration(&mut self) {
+        self.calib.att.phase = Phase::Done;
+        let Some(c) = calibrate_noise(&self.calib.frames) else {
+            self.calib.message = Some("Not enough audio was heard to measure the room. Check that the microphone is working.".into());
+            return;
+        };
+        self.calib.result = Some(c);
+        self.save_calibration(c);
+    }
+
+    /// Store a calibration for the active singer (or for this session only without one).
+    pub(crate) fn save_calibration(&mut self, c: NoiseCalibration) {
+        match (&self.db, self.current_user) {
+            (Some(db), Some(uid)) => {
+                match db.set_calibration(uid, Some((c.noise_floor_db as f64, c.gate_db as f64))) {
+                    Ok(_) => {
+                        self.calib.message = Some("Saved to this singer's profile.".into());
+                        self.reload_users();
+                    }
+                    Err(e) => {
+                        self.session_gate = Some(c.gate_db);
+                        self.calib.message = Some(format!(
+                            "Could not save ({e:#}); using it for this session only."
+                        ));
+                    }
+                }
+            }
+            _ => {
+                self.session_gate = Some(c.gate_db);
+                self.calib.message =
+                    Some("No profile selected: applied for this session only.".into());
+            }
+        }
+        self.apply_gate();
+    }
+
+    /// Forget the active singer's calibration.
+    pub(crate) fn clear_calibration(&mut self) {
+        self.session_gate = None;
+        if let (Some(db), Some(uid)) = (&self.db, self.current_user)
+            && let Err(e) = db.set_calibration(uid, None)
+        {
+            self.status = Some(format!("Could not clear the calibration: {e:#}"));
+        }
+        self.reload_users();
+        self.apply_gate();
+        self.calib = new_calib();
+    }
+
+    // ---- misc -------------------------------------------------------------------
+
+    /// Confetti for a great score.
+    pub(crate) fn celebrate(&mut self, score: f32) {
+        if score >= 75.0 {
+            self.fx.confetti_requested = true;
         }
     }
 }
@@ -518,1037 +1420,635 @@ impl Drop for VocalForgeApp {
 }
 
 fn open_db() -> (Option<Db>, String, Option<String>) {
+    let fallback = |first: String| match Db::open_in_memory() {
+        Ok(db) => (
+            Some(db),
+            "in memory (not saved)".to_owned(),
+            Some(format!("{first}; using a temporary in-memory database")),
+        ),
+        Err(e2) => (None, "unavailable".into(), Some(format!("{first}; {e2:#}"))),
+    };
     let path = match crate::db::default_db_path() {
         Ok(p) => p,
-        Err(e) => {
-            return match Db::open_in_memory() {
-                Ok(db) => (
-                    Some(db),
-                    "in memory (not saved)".into(),
-                    Some(format!("{e:#}; using a temporary in-memory database")),
-                ),
-                Err(e2) => (None, "unavailable".into(), Some(format!("{e:#}; {e2:#}"))),
-            };
-        }
+        Err(e) => return fallback(format!("{e:#}")),
     };
     let shown = path.display().to_string();
     match Db::open(&path) {
         Ok(db) => (Some(db), shown, None),
-        Err(e) => match Db::open_in_memory() {
-            Ok(db) => (
-                Some(db),
-                "in memory (not saved)".into(),
-                Some(format!("{e:#}; using a temporary in-memory database")),
-            ),
-            Err(e2) => (None, "unavailable".into(), Some(format!("{e:#}; {e2:#}"))),
-        },
+        Err(e) => fallback(format!("{e:#}")),
     }
+}
+
+/// Command-line options.
+#[derive(Debug, Default, PartialEq)]
+pub struct Cli {
+    /// `--tour DIR`: run a scripted demo-voice tour and save screenshots in DIR.
+    pub tour_dir: Option<std::path::PathBuf>,
+    /// `--demo`: start with the synthetic demo voice instead of a microphone.
+    pub demo: bool,
+    /// `--help`
+    pub help: bool,
+}
+
+impl Cli {
+    /// Parse arguments (without the program name). Unknown flags are an error.
+    pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let mut cli = Cli::default();
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--tour" => {
+                    cli.tour_dir = Some(it.next().ok_or("--tour needs a directory")?.into());
+                    cli.demo = true;
+                }
+                "--demo" => cli.demo = true,
+                "-h" | "--help" => cli.help = true,
+                other => return Err(format!("unknown option {other:?} (try --help)")),
+            }
+        }
+        Ok(cli)
+    }
+}
+
+/// Usage text.
+pub const USAGE: &str = "Vocal Forge: a desktop voice trainer\n\n\
+USAGE: vocal-forge [--demo] [--tour DIR]\n\n\
+  --demo       start with the synthetic demo voice instead of the microphone\n\
+  --tour DIR   run a scripted tour with the demo voice (temporary data) and save\n\
+               screenshots into DIR, then exit\n\
+  -h, --help   show this text\n\n\
+Data lives in $VOCAL_FORGE_DB or the platform data directory.";
+
+/// Start the native window.
+pub fn run() -> eframe::Result {
+    let cli = match Cli::parse(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if cli.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Vocal Forge")
+            .with_inner_size(if cli.tour_dir.is_some() {
+                [1180.0, 1120.0]
+            } else {
+                [1180.0, 800.0]
+            })
+            .with_min_inner_size([820.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Vocal Forge",
+        options,
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            let mut app = if let Some(dir) = cli.tour_dir.clone() {
+                let mut a = VocalForgeApp::with_db(
+                    Db::open_in_memory().ok(),
+                    "temporary tour data".into(),
+                    None,
+                );
+                crate::tour::prepare(&mut a, dir);
+                a
+            } else {
+                let mut a = VocalForgeApp::new();
+                if cli.demo {
+                    a.use_demo_input();
+                }
+                a
+            };
+            app.last_frame_time = 0.0;
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 impl eframe::App for VocalForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now_t = ctx.input(|i| i.time);
+        let dt = (now_t - self.last_frame_time).clamp(0.0, 0.1) as f32;
+        self.last_frame_time = now_t;
         self.pump_audio();
-        if self.input.is_some() || self.tone_playing() {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        }
+        crate::tour::step(self, &ctx);
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.screen {
-                    Screen::Menu => self.menu(ui),
-                    Screen::Exercise(k) => self.exercise(ui, k),
-                    Screen::Profiles => self.profiles(ui),
-                    Screen::History => self.history(ui),
-                });
-        });
+        let chrome = egui::Frame::new()
+            .fill(theme::PANEL)
+            .inner_margin(Margin::symmetric(18, 8))
+            .stroke(Stroke::new(1.0, theme::STROKE));
+        egui::Panel::top("top")
+            .frame(chrome)
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status")
+            .frame(chrome.inner_margin(Margin::symmetric(18, 5)))
+            .show(ui, |ui| self.status_bar(ui));
+        let mut area = ui.max_rect();
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(26, 18)),
+            )
+            .show(ui, |ui| {
+                area = ui.max_rect();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(1180.0));
+                        match self.screen {
+                            Screen::Welcome => self.welcome(ui),
+                            Screen::Home => self.home_screen(ui),
+                            Screen::Exercise(k) => self.exercise(ui, k),
+                            Screen::Profiles => self.profiles(ui),
+                            Screen::History => self.history_screen(ui),
+                            Screen::Settings => self.settings(ui),
+                        }
+                    });
+            });
+        self.fx.draw(&ctx, area, dt);
+        let animating = self.input.is_some()
+            || self.input_pending.is_some()
+            || self.tone_playing()
+            || self.fx.active()
+            || self.tour.is_some()
+            || matches!(
+                self.screen,
+                Screen::Home | Screen::Exercise(_) | Screen::Welcome
+            );
+        if animating {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 
-// ---- UI ------------------------------------------------------------------
-
 impl VocalForgeApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Vocal Forge").size(20.0).strong());
-            ui.separator();
+            // Logo: three little voice bars + wordmark.
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+            for (i, h) in [0.45f32, 1.0, 0.7].iter().enumerate() {
+                let x = rect.left() + 4.0 + i as f32 * 9.0;
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(x, rect.center().y - 11.0 * h),
+                    egui::pos2(x + 6.0, rect.center().y + 11.0 * h),
+                );
+                ui.painter().rect_filled(
+                    bar,
+                    CornerRadius::same(3),
+                    [theme::TEAL, theme::ACCENT, theme::CORAL][i],
+                );
+            }
+            if resp.clicked() && self.current_user.is_some() {
+                self.set_screen(Screen::Home);
+            }
+            ui.label(RichText::new("Vocal Forge").size(21.0).strong());
+            ui.add_space(14.0);
+            let active_user = self.current_user.is_some();
             for (label, screen) in [
-                ("Exercises", Screen::Menu),
-                ("Profiles", Screen::Profiles),
+                ("Home", Screen::Home),
                 ("History", Screen::History),
+                ("Settings", Screen::Settings),
             ] {
-                let active = match (self.screen, screen) {
-                    (Screen::Exercise(_), Screen::Menu) => true,
-                    (a, b) => a == b,
-                };
-                if ui.selectable_label(active, label).clicked() {
+                let selected = self.screen == screen
+                    || (screen == Screen::Home && matches!(self.screen, Screen::Exercise(_)));
+                let text = RichText::new(label).size(15.5).color(if selected {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_DIM
+                });
+                let enabled = active_user || screen == Screen::Settings;
+                let r = ui.add_enabled(
+                    enabled,
+                    egui::Button::new(text)
+                        .fill(if selected {
+                            theme::CARD_HI
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE),
+                );
+                if r.clicked() {
                     self.set_screen(screen);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let current = self
-                    .user()
-                    .map_or_else(|| "No profile".to_owned(), |u| u.name.clone());
-                let mut pick = self.current_user;
-                egui::ComboBox::from_id_salt("user-pick")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        for u in &self.users {
-                            ui.selectable_value(&mut pick, Some(u.id), &u.name);
-                        }
-                        if self.users.is_empty() {
-                            ui.label("No profiles yet");
-                        }
-                    });
-                if pick != self.current_user {
-                    self.select_user(pick);
-                }
-                ui.label("Profile:");
+                self.user_menu(ui);
             });
         });
-        ui.add_space(4.0);
+    }
+
+    fn user_menu(&mut self, ui: &mut egui::Ui) {
+        let (id, name) = match self.user() {
+            Some(u) => (u.id, u.name.clone()),
+            None => (0, "No singer".to_owned()),
+        };
+        let users = self.users.clone();
+        let mut action: Option<Option<i64>> = None;
+        let mut manage = false;
+        ui.menu_button(RichText::new(format!("  {name}  ")).size(15.5), |ui| {
+            ui.set_min_width(190.0);
+            for u in &users {
+                ui.horizontal(|ui| {
+                    theme::avatar(ui, u.id, &u.name, 22.0);
+                    if ui
+                        .selectable_label(Some(u.id) == self.current_user, &u.name)
+                        .clicked()
+                    {
+                        action = Some(Some(u.id));
+                        ui.close();
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Who's practising?").clicked() {
+                action = Some(None);
+                ui.close();
+            }
+            if ui.button("Manage profiles…").clicked() {
+                manage = true;
+                ui.close();
+            }
+        });
+        if self.current_user.is_some() {
+            theme::avatar(ui, id, &name, 28.0);
+        }
+        match action {
+            Some(Some(id)) => {
+                self.select_user(Some(id));
+                self.set_screen(Screen::Home);
+            }
+            Some(None) => self.set_screen(Screen::Welcome),
+            None => {}
+        }
+        if manage {
+            self.set_screen(Screen::Profiles);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            match (&self.input, &self.input_message) {
-                (Some(i), None) => {
-                    status_dot(ui, GOOD);
-                    ui.label(i.label());
-                }
-                (Some(i), Some(m)) => {
-                    status_dot(ui, OK);
-                    ui.label(format!("{} — {m}", i.label()));
-                }
-                (None, Some(m)) => {
-                    status_dot(ui, BAD);
-                    ui.label(m);
-                }
-                (None, None) => {
-                    status_dot(ui, BAD);
-                    ui.label("No input");
-                }
-            }
-            ui.separator();
-            match &self.tone {
-                Some(t) => ui.label(format!("Output: {}", t.device_name())),
-                None => ui.label(match &self.tone_message {
-                    Some(m) => format!("Output: {m}"),
-                    None => "Output: opens on first reference tone".into(),
-                }),
-            };
-            ui.separator();
-            ui.label(format!("DB: {}", self.db_location));
-            if let Some(e) = &self.db_error {
-                ui.colored_label(BAD, e);
-            }
-            if let Some(s) = &self.status {
-                ui.separator();
-                ui.colored_label(OK, s);
-            }
-        });
-    }
-
-    fn menu(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Choose an exercise");
-        if self.current_user.is_none() {
-            ui.horizontal(|ui| {
-                ui.colored_label(OK, "No profile selected — results won't be saved.");
-                if ui.button("Create a profile").clicked() {
-                    self.set_screen(Screen::Profiles);
-                }
-            });
-        }
-        ui.add_space(8.0);
-        for kind in ExerciseKind::ALL {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(kind.title()).size(16.0).strong());
-                            if kind.is_ready() {
-                                ui.colored_label(GOOD, "ready");
-                            } else {
-                                ui.colored_label(Color32::GRAY, "coming soon");
-                            }
-                        });
-                        ui.label(kind.summary());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if kind.is_ready() { "Start" } else { "Preview" };
-                        if ui.button(label).clicked() {
-                            self.set_screen(Screen::Exercise(kind));
-                        }
-                    });
-                });
-            });
-            ui.add_space(4.0);
-        }
-    }
-
-    fn exercise(&mut self, ui: &mut egui::Ui, kind: ExerciseKind) {
         ui.horizontal(|ui| {
-            if ui.button("< Exercises").clicked() {
-                self.set_screen(Screen::Menu);
-            }
-            ui.heading(kind.title());
-        });
-        ui.label(kind.summary());
-        ui.add_space(6.0);
-        self.input_banner(ui);
-        match kind {
-            ExerciseKind::Crescendo => self.crescendo_ui(ui),
-            ExerciseKind::PitchRange => self.range_ui(ui),
-            other => self.placeholder_ui(ui, other),
-        }
-    }
-
-    fn input_banner(&mut self, ui: &mut egui::Ui) {
-        if self.input_pending.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Opening the microphone…");
-            });
-            return;
-        }
-        if self.input.is_some() && self.input_message.is_none() {
-            ui.horizontal(|ui| {
-                if self.is_demo() {
-                    ui.colored_label(OK, "Using the synthetic demo voice, not a microphone.");
-                    if ui.button("Try microphone again").clicked() {
-                        self.open_mic();
-                    }
-                } else if ui
-                    .small_button("No sound? Use the demo voice instead")
-                    .clicked()
-                {
-                    self.use_demo_input();
-                }
-            });
-            return;
-        }
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(70, 40, 30))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Microphone unavailable").strong().color(BAD));
-                if let Some(m) = &self.input_message {
-                    ui.label(m);
-                }
-                ui.label(
-                    "Connect a microphone and retry, or use the demo voice to see how the \
-                     exercise works.",
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Retry microphone").clicked() {
-                        self.open_mic();
-                    }
-                    if ui.button("Use demo input (synthetic voice)").clicked() {
-                        self.use_demo_input();
-                    }
-                });
-            });
-        ui.add_space(6.0);
-    }
-
-    fn target_and_tone_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Target note:");
-            if ui.small_button("−").clicked() && self.target_midi > *TARGET_RANGE.start() {
-                self.target_midi -= 1;
-            }
-            let mut m = self.target_midi;
-            egui::ComboBox::from_id_salt("target-note")
-                .selected_text(midi_name(m))
-                .width(70.0)
-                .show_ui(ui, |ui| {
-                    for n in TARGET_RANGE {
-                        ui.selectable_value(&mut m, n, midi_name(n));
-                    }
-                });
-            self.target_midi = m;
-            if ui.small_button("+").clicked() && self.target_midi < *TARGET_RANGE.end() {
-                self.target_midi += 1;
-            }
-            ui.label(format!("{:.1} Hz", midi_to_hz(self.target_midi as f32)));
-            ui.separator();
-            let playing = self.tone_playing();
-            if ui
-                .button(if playing {
-                    "Stop tone"
+            let (color, text) = if self.input_pending.is_some() {
+                (theme::GOLD, "Opening the microphone…".to_owned())
+            } else if let Some(i) = &self.input {
+                if self.input_message.is_some() {
+                    (theme::CORAL, i.label())
+                } else if i.is_demo() {
+                    (theme::GOLD, i.label())
                 } else {
-                    "Play reference"
-                })
-                .clicked()
-            {
-                self.set_tone(!playing);
-            }
-            if ui
-                .add(egui::Slider::new(&mut self.tone_volume, 0.0..=0.6).text("volume"))
-                .changed()
-                && let Some(t) = &self.tone
-            {
-                t.set_volume(self.tone_volume);
-            }
-        });
-        if let Some(t) = &self.tone {
-            t.set_hz(midi_to_hz(self.target_midi as f32));
-        }
-        if let Some(m) = &self.tone_message {
-            ui.colored_label(BAD, format!("Reference tone unavailable: {m}"));
-        } else {
-            ui.small("Tip: use headphones so the reference tone doesn't leak into the mic.");
-        }
-    }
-
-    fn live_readout(&self, ui: &mut egui::Ui, target_midi: Option<i32>) {
-        let f = self.latest;
-        ui.horizontal(|ui| match f.and_then(|f| f.hz) {
-            Some(hz) => {
-                let n = NoteReading::from_hz(hz).expect("positive hz");
-                ui.label(RichText::new(format!("{hz:6.1} Hz")).size(28.0).monospace());
-                ui.label(RichText::new(&n.name).size(28.0).strong());
-                ui.label(
-                    RichText::new(format!("{:+.0}¢", n.cents))
-                        .size(20.0)
-                        .color(cents_color(n.cents)),
-                );
-                if let Some(t) = target_midi {
-                    let off = cents_between(midi_to_hz(t as f32), hz);
-                    ui.separator();
+                    (theme::GREEN, i.label())
+                }
+            } else {
+                (theme::CORAL, "No microphone".to_owned())
+            };
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.5, color);
+            ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+            ui.label(
+                RichText::new(format!("gate {:.0} dB", self.gate_db()))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            if let Some(i) = &self.input {
+                let d = i.dropped_samples();
+                if d > 0 {
                     ui.label(
-                        RichText::new(format!("vs {}: {off:+.0}¢", midi_name(t)))
-                            .size(18.0)
-                            .color(cents_color(off)),
+                        RichText::new(format!("{d} samples dropped"))
+                            .small()
+                            .color(theme::GOLD),
                     );
                 }
             }
-            None => {
-                ui.label(RichText::new("   —   Hz").size(28.0).monospace().weak());
-                ui.label(RichText::new("(no pitch)").weak());
+            if let Some(s) = &self.status {
+                ui.label(RichText::new(s).small().color(theme::CORAL));
             }
-        });
-        level_meter(ui, f.map_or(-100.0, |f| f.db));
-    }
-
-    fn crescendo_ui(&mut self, ui: &mut egui::Ui) {
-        self.target_and_tone_controls(ui);
-        ui.add_space(6.0);
-        self.live_readout(ui, Some(self.target_midi));
-        let t = self.target_midi as f32;
-        pitch_trace(
-            ui,
-            &self.trace,
-            self.now(),
-            t - 4.0,
-            t + 4.0,
-            Some(t),
-            220.0,
-        );
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.add_enabled(
-                !self.crescendo.recording,
-                egui::Slider::new(&mut self.crescendo.duration_secs, 4.0..=15.0)
-                    .text("seconds")
-                    .step_by(1.0),
-            );
-            if self.crescendo.recording {
-                if ui.button("Stop").clicked() {
-                    self.finish_crescendo();
-                }
-                let p = ((self.now() - self.crescendo.start_t) / self.crescendo.duration_secs)
-                    .clamp(0.0, 1.0);
-                ui.add(
-                    egui::ProgressBar::new(p)
-                        .desired_width(240.0)
-                        .text("soft to loud"),
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("data: {}", self.db_location))
+                        .small()
+                        .color(theme::TEXT_DIM),
                 );
-            } else if ui
-                .add_enabled(self.input.is_some(), egui::Button::new("Start crescendo"))
-                .clicked()
-            {
-                self.start_crescendo();
-            }
-        });
-        ui.small(
-            "Start softly on an open vowel (\"ah\" or \"oo\"), keep the pitch on the target line, \
-             and grow steadily louder until the bar fills.",
-        );
-
-        if self.crescendo.recording || self.crescendo.result.is_some() {
-            ui.label(RichText::new("Loudness over the attempt").strong());
-            loudness_trace(
-                ui,
-                &self.crescendo.frames,
-                self.crescendo.start_t,
-                self.crescendo.duration_secs,
-            );
-        }
-
-        if let Some(r) = self.crescendo.result.clone() {
-            ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.heading(format!("Result: {:.0} / 100", r.overall_score));
-                    if r.completed {
-                        ui.colored_label(GOOD, "completed");
-                    } else {
-                        ui.colored_label(OK, "too short to count as completed");
-                    }
-                });
-                score_bar(ui, "Pitch stability", r.stability_score, &format!("±{:.0}¢ wobble (std dev)", r.pitch_sd_cents));
-                score_bar(ui, "Held the target", r.target_score, &format!("{:.0}% of the time within ±50¢ ({:.0}% within ±25¢), mean {:.0}¢ off", r.on_target_ratio * 100.0, r.tight_ratio * 100.0, r.mean_abs_cents_off));
-                score_bar(ui, "Loudness ramp", r.ramp_score, &format!("{:+.1} dB from start to end, {:+.1} dB/s, smoothness r = {:.2}", r.end_db - r.start_db, r.ramp_slope_db_per_s, r.ramp_r));
-                let median = NoteReading::from_hz(r.median_hz).map(|n| n.label()).unwrap_or_default();
-                ui.label(format!(
-                    "Sang {median} ({:.1} Hz) for {:.1} of {:.1} s; range during attempt {:.1}–{:.1} Hz.",
-                    r.median_hz, r.voiced_secs, r.duration_secs, r.lowest_hz, r.highest_hz
-                ));
             });
-        }
-        self.save_line(ui, true);
-    }
-
-    /// Shows "saved" / error / "Save" for the current exercise result.
-    fn save_line(&mut self, ui: &mut egui::Ui, crescendo: bool) {
-        let (saved, message, has_result) = if crescendo {
-            (
-                self.crescendo.saved_id,
-                self.crescendo.message.clone(),
-                self.crescendo.result.is_some(),
-            )
-        } else {
-            (
-                self.range.saved_id,
-                self.range.message.clone(),
-                self.range.finished && self.range.tracker.lowest_hz.is_some(),
-            )
-        };
-        let who = self.user().map(|u| u.name.clone());
-        ui.horizontal(|ui| {
-            if let (Some(_), Some(name)) = (saved, &who) {
-                ui.colored_label(GOOD, format!("Saved to {name}'s history."));
-            } else if let Some(m) = &message {
-                ui.colored_label(OK, m);
-            }
-            if has_result && saved.is_none() && who.is_some() && ui.button("Save result").clicked()
-            {
-                if crescendo {
-                    self.save_crescendo();
-                } else {
-                    self.save_range();
-                }
-            }
         });
     }
-
-    fn range_ui(&mut self, ui: &mut egui::Ui) {
-        self.live_readout(ui, None);
-        let (lo, hi) = (self.range.tracker.lowest_hz, self.range.tracker.highest_hz);
-        let mut y_lo: f32 = 40.0;
-        let mut y_hi: f32 = 76.0;
-        if let Some(l) = lo {
-            y_lo = y_lo.min(hz_to_midi(l) - 2.0);
-        }
-        if let Some(h) = hi {
-            y_hi = y_hi.max(hz_to_midi(h) + 2.0);
-        }
-        pitch_trace(ui, &self.trace, self.now(), y_lo, y_hi, None, 260.0);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if self.range.recording {
-                if ui.button("Stop and save").clicked() {
-                    self.finish_range();
-                }
-                ui.label(format!(
-                    "Exploring… {:.0} s",
-                    self.now() - self.range.start_t
-                ));
-            } else if ui
-                .add_enabled(self.input.is_some(), egui::Button::new("Start exploring"))
-                .clicked()
-            {
-                self.start_range();
-            }
-        });
-        ui.small(
-            "Glide slowly down to your lowest comfortable note and hold it, then up to your \
-             highest. Don't push: comfortable means no strain.",
-        );
-        ui.add_space(6.0);
-        egui::Grid::new("range-grid").num_columns(2).show(ui, |ui| {
-            ui.label("Lowest held:");
-            ui.label(RichText::new(fmt_note(lo)).size(18.0).strong());
-            ui.end_row();
-            ui.label("Highest held:");
-            ui.label(RichText::new(fmt_note(hi)).size(18.0).strong());
-            ui.end_row();
-            ui.label("Span:");
-            ui.label(match self.range.tracker.span_semitones() {
-                Some(s) => format!("{s:.1} semitones ({:.1} octaves)", s / 12.0),
-                None => "—".into(),
-            });
-            ui.end_row();
-        });
-        self.save_line(ui, false);
-    }
-
-    fn placeholder_ui(&mut self, ui: &mut egui::Ui, kind: ExerciseKind) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Coming soon").size(22.0).strong());
-            ui.label("This exercise isn't scored yet. Planned for it:");
-            let plan: &[&str] = match kind {
-                ExerciseKind::Breathing => &[
-                    "A visual pacer for inhale 4 · hold 4 · exhale 8 (adjustable).",
-                    "Hissed 'sss' exhale timer driven by the mic level, with a steadiness score.",
-                    "Logs the longest steady exhale per session.",
-                ],
-                ExerciseKind::Humming => &[
-                    "Hum on a target note with the reference tone.",
-                    "Resonance score from the 2–4 kHz energy ratio and harmonic-to-noise ratio.",
-                    "Logs best resonance score.",
-                ],
-                ExerciseKind::LipTrill => &[
-                    "Follow a glide curve (e.g. a fifth up and back) on the pitch trace.",
-                    "Score how closely and smoothly the slide tracks the curve.",
-                    "Logs the lowest and highest notes reached during slides.",
-                ],
-                _ => &[],
-            };
-            for p in plan {
-                ui.label(format!("• {p}"));
-            }
-        });
-        if kind != ExerciseKind::Breathing {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Free practice with the live pitch tracker").strong());
-            self.target_and_tone_controls(ui);
-            self.live_readout(ui, Some(self.target_midi));
-            let t = self.target_midi as f32;
-            pitch_trace(
-                ui,
-                &self.trace,
-                self.now(),
-                t - 12.0,
-                t + 12.0,
-                Some(t),
-                220.0,
-            );
-        } else {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Live input level").strong());
-            level_meter(ui, self.latest.map_or(-100.0, |f| f.db));
-        }
-    }
-
-    fn profiles(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Profiles");
-        if self.db.is_none() {
-            ui.colored_label(
-                BAD,
-                "The database is unavailable, so profiles can't be stored.",
-            );
-            return;
-        }
-        ui.columns(2, |cols| {
-            let ui = &mut cols[0];
-            ui.label(RichText::new("Singers").strong());
-            if self.users.is_empty() {
-                ui.label("No profiles yet. Create one on the right.");
-            }
-            let users = self.users.clone();
-            for u in &users {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let current = self.current_user == Some(u.id);
-                        ui.label(RichText::new(&u.name).strong());
-                        if let Some(v) = &u.voice_type {
-                            ui.label(RichText::new(v).weak());
-                        }
-                        if current {
-                            ui.colored_label(GOOD, "active");
-                        }
-                    });
-                    if let Some(n) = &u.notes {
-                        ui.label(RichText::new(n).italics());
-                    }
-                    ui.small(format!("since {}", fmt_ts(&u.created_at)));
-                    ui.horizontal(|ui| {
-                        if self.current_user != Some(u.id) && ui.button("Use").clicked() {
-                            self.select_user(Some(u.id));
-                        }
-                        if ui.button("Edit").clicked() {
-                            self.form = ProfileForm {
-                                editing: Some(u.id),
-                                name: u.name.clone(),
-                                voice_type: u.voice_type.clone(),
-                                notes: u.notes.clone().unwrap_or_default(),
-                                error: None,
-                            };
-                        }
-                        if self.confirm_delete == Some(u.id) {
-                            ui.colored_label(BAD, "Delete profile and all history?");
-                            if ui.button("Yes, delete").clicked() {
-                                self.delete_user(u.id);
-                            }
-                            if ui.button("Cancel").clicked() {
-                                self.confirm_delete = None;
-                            }
-                        } else if ui.button("Delete").clicked() {
-                            self.confirm_delete = Some(u.id);
-                        }
-                    });
-                });
-            }
-
-            let ui = &mut cols[1];
-            let editing = self.form.editing;
-            ui.label(
-                RichText::new(if editing.is_some() {
-                    "Edit profile"
-                } else {
-                    "New profile"
-                })
-                .strong(),
-            );
-            egui::Grid::new("profile-form")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.form.name);
-                    ui.end_row();
-                    ui.label("Voice type");
-                    egui::ComboBox::from_id_salt("voice-type")
-                        .selected_text(self.form.voice_type.as_deref().unwrap_or("Not sure"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.form.voice_type, None, "Not sure");
-                            for (v, m) in VOICE_TYPES {
-                                ui.selectable_value(
-                                    &mut self.form.voice_type,
-                                    Some(v.to_owned()),
-                                    format!("{v} (targets {})", midi_name(m)),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Notes");
-                    ui.text_edit_multiline(&mut self.form.notes);
-                    ui.end_row();
-                });
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if editing.is_some() {
-                        "Save changes"
-                    } else {
-                        "Create profile"
-                    })
-                    .clicked()
-                {
-                    self.submit_form();
-                }
-                if editing.is_some() && ui.button("Cancel").clicked() {
-                    self.form = ProfileForm::default();
-                }
-            });
-            if let Some(e) = &self.form.error {
-                ui.colored_label(BAD, e);
-            }
-        });
-    }
-
-    fn submit_form(&mut self) {
-        let Some(db) = &self.db else { return };
-        let input = UserInput {
-            name: self.form.name.clone(),
-            voice_type: self.form.voice_type.clone(),
-            notes: Some(self.form.notes.clone()),
-        };
-        let res = match self.form.editing {
-            Some(id) => db.update_user(id, &input).map(|_| id),
-            None => db.create_user(&input).map(|u| u.id),
-        };
-        match res {
-            Ok(id) => {
-                let was_new = self.form.editing.is_none();
-                self.form = ProfileForm::default();
-                self.reload_users();
-                if was_new || self.current_user.is_none() {
-                    self.select_user(Some(id));
-                }
-                self.history = None;
-            }
-            Err(e) => self.form.error = Some(format!("{e:#}")),
-        }
-    }
-
-    fn delete_user(&mut self, id: i64) {
-        self.confirm_delete = None;
-        if self.current_user == Some(id) {
-            // The session is deleted by the cascade; just forget it.
-            self.session_id = None;
-            self.current_user = None;
-        }
-        if let Some(db) = &self.db
-            && let Err(e) = db.delete_user(id)
-        {
-            self.status = Some(format!("Delete failed: {e:#}"));
-        }
-        if self.form.editing == Some(id) {
-            self.form = ProfileForm::default();
-        }
-        self.history = None;
-        self.reload_users();
-    }
-
-    fn history(&mut self, ui: &mut egui::Ui) {
-        ui.heading("History");
-        let Some(user) = self.user().cloned() else {
-            ui.label("Pick or create a profile to see its history.");
-            return;
-        };
-        let Some(db) = &self.db else { return };
-        if self.history.as_ref().is_none_or(|h| h.0 != user.id) {
-            match (db.user_stats(user.id), db.recent_results(user.id, 50)) {
-                (Ok(s), Ok(r)) => self.history = Some((user.id, s, r)),
-                (Err(e), _) | (_, Err(e)) => {
-                    ui.colored_label(BAD, format!("Could not load history: {e:#}"));
-                    return;
-                }
-            }
-        }
-        let (_, stats, recent) = self.history.as_ref().expect("loaded above");
-        ui.label(format!(
-            "{} · {} practice {} · {} {}",
-            user.name,
-            stats.sessions,
-            if stats.sessions == 1 {
-                "session"
-            } else {
-                "sessions"
-            },
-            stats.results,
-            if stats.results == 1 {
-                "result"
-            } else {
-                "results"
-            },
-        ));
-        ui.add_space(6.0);
-        egui::Grid::new("bests").num_columns(2).show(ui, |ui| {
-            ui.label("Lowest note reached:");
-            ui.label(RichText::new(fmt_note(stats.best_lowest_hz.map(|h| h as f32))).strong());
-            ui.end_row();
-            ui.label("Highest note reached:");
-            ui.label(RichText::new(fmt_note(stats.best_highest_hz.map(|h| h as f32))).strong());
-            ui.end_row();
-            ui.label("Best resonance score:");
-            ui.label(match stats.best_resonance {
-                Some(r) => format!("{r:.2}"),
-                None => "— (resonance scoring not implemented yet)".into(),
-            });
-            ui.end_row();
-        });
-        ui.add_space(8.0);
-        ui.label(RichText::new("By exercise").strong());
-        egui::Grid::new("by-kind")
-            .striped(true)
-            .num_columns(4)
-            .show(ui, |ui| {
-                for h in ["Exercise", "Attempts", "Completed", "Last"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
-                for k in &stats.by_kind {
-                    ui.label(kind_title(&k.kind));
-                    ui.label(k.attempts.to_string());
-                    ui.label(k.completed.to_string());
-                    ui.label(fmt_ts(&k.last_at));
-                    ui.end_row();
-                }
-            });
-        ui.add_space(8.0);
-        ui.label(RichText::new("Recent results").strong());
-        egui::Grid::new("recent")
-            .striped(true)
-            .num_columns(5)
-            .show(ui, |ui| {
-                for h in ["When", "Exercise", "Low", "High", "Score / done"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
-                for r in recent {
-                    ui.label(fmt_ts(&r.created_at));
-                    ui.label(kind_title(&r.kind));
-                    ui.label(fmt_note(r.lowest_hz.map(|h| h as f32)));
-                    ui.label(fmt_note(r.highest_hz.map(|h| h as f32)));
-                    let score = r.metrics.get("overall_score").and_then(|v| v.as_f64());
-                    ui.label(format!(
-                        "{}{}",
-                        score.map_or(String::new(), |s| format!("{s:.0} · ")),
-                        if r.completed { "done" } else { "—" }
-                    ));
-                    ui.end_row();
-                }
-            });
-    }
 }
 
-// ---- small widgets & formatting ---------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::UserInput;
+    use crate::notes::midi_to_hz;
 
-fn kind_title(id: &str) -> String {
-    ExerciseKind::from_id(id).map_or_else(|| id.to_owned(), |k| k.title().to_owned())
-}
-
-fn fmt_note(hz: Option<f32>) -> String {
-    match hz.and_then(|h| NoteReading::from_hz(h).map(|n| (h, n))) {
-        Some((h, n)) => format!("{} ({h:.1} Hz)", n.label()),
-        None => "—".into(),
-    }
-}
-
-/// `2026-12-09T23:57:01.123Z` → `2026-12-09 23:57 UTC`.
-fn fmt_ts(ts: &str) -> String {
-    match ts.get(..16) {
-        Some(head) => format!("{} UTC", head.replacen('T', " ", 1)),
-        None => ts.to_owned(),
-    }
-}
-
-fn status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (resp, painter) = ui.allocate_painter(Vec2::splat(12.0), Sense::hover());
-    painter.circle_filled(resp.rect.center(), 5.0, color);
-}
-
-fn cents_color(c: f32) -> Color32 {
-    match c.abs() {
-        x if x <= 15.0 => GOOD,
-        x if x <= 35.0 => OK,
-        _ => BAD,
-    }
-}
-
-fn score_bar(ui: &mut egui::Ui, label: &str, score: f32, detail: &str) {
-    ui.horizontal(|ui| {
-        ui.add_sized([130.0, 18.0], egui::Label::new(label));
-        let color = if score >= 70.0 {
-            GOOD
-        } else if score >= 40.0 {
-            OK
-        } else {
-            BAD
-        };
-        ui.add(
-            egui::ProgressBar::new(score / 100.0)
-                .desired_width(200.0)
-                .fill(color)
-                .text(format!("{score:.0}")),
-        );
-        ui.label(RichText::new(detail).weak());
-    });
-}
-
-/// Horizontal dBFS meter from -60 to 0 dB.
-fn level_meter(ui: &mut egui::Ui, db: f32) {
-    ui.horizontal(|ui| {
-        ui.label("Level");
-        let width = (ui.available_width() - 90.0).max(120.0);
-        let (resp, painter) = ui.allocate_painter(Vec2::new(width, 16.0), Sense::hover());
-        let rect = resp.rect;
-        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-        let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let color = if db > -6.0 {
-            BAD
-        } else if db > -18.0 {
-            OK
-        } else {
-            GOOD
-        };
-        let mut fill = rect;
-        fill.set_width(rect.width() * frac);
-        painter.rect_filled(fill, 3.0, color);
-        for mark in [-48.0, -36.0, -24.0, -12.0] {
-            let x = rect.left() + rect.width() * (mark + 60.0) / 60.0;
-            painter.vline(
-                x,
-                rect.y_range(),
-                Stroke::new(1.0, Color32::from_black_alpha(120)),
-            );
-        }
-        painter.rect_stroke(
-            rect,
-            3.0,
-            Stroke::new(1.0, Color32::GRAY),
-            StrokeKind::Inside,
-        );
-        ui.label(if db <= -99.0 {
-            "  —  dB".to_owned()
-        } else {
-            format!("{db:5.1} dB")
-        });
-    });
-}
-
-/// Scrolling pitch trace: y axis in MIDI note numbers, newest at the right.
-fn pitch_trace(
-    ui: &mut egui::Ui,
-    trace: &VecDeque<Frame>,
-    now: f32,
-    y_lo: f32,
-    y_hi: f32,
-    target: Option<f32>,
-    height: f32,
-) {
-    let (resp, painter) =
-        ui.allocate_painter(Vec2::new(ui.available_width(), height), Sense::hover());
-    let rect = resp.rect;
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-    let plot = Rect::from_min_max(
-        rect.min + Vec2::new(44.0, 4.0),
-        rect.max - Vec2::new(6.0, 4.0),
-    );
-    let y_of = |m: f32| plot.bottom() - (m - y_lo) / (y_hi - y_lo) * plot.height();
-    let x_of = |t: f32| plot.right() - (now - t) / TRACE_SECS * plot.width();
-
-    let label_color = ui.visuals().weak_text_color();
-    let span = y_hi - y_lo;
-    let step = if span > 30.0 {
-        12
-    } else if span > 14.0 {
-        2
-    } else {
-        1
-    };
-    for m in (y_lo.ceil() as i32)..=(y_hi.floor() as i32) {
-        let natural = !matches!(m.rem_euclid(12), 1 | 3 | 6 | 8 | 10);
-        let y = y_of(m as f32);
-        let c = if m.rem_euclid(12) == 0 { 50 } else { 28 };
-        painter.hline(
-            plot.x_range(),
-            y,
-            Stroke::new(1.0, Color32::from_white_alpha(c)),
-        );
-        let labelled = if step == 12 {
-            m.rem_euclid(12) == 0
-        } else {
-            natural && m % step == 0 || step == 1 && natural
-        };
-        if labelled {
-            painter.text(
-                Pos2::new(rect.left() + 4.0, y),
-                Align2::LEFT_CENTER,
-                midi_name(m),
-                FontId::monospace(11.0),
-                label_color,
-            );
-        }
-    }
-    if let Some(t) = target {
-        let band = |c: f32| {
-            Rect::from_x_y_ranges(plot.x_range(), y_of(t + c / 100.0)..=y_of(t - c / 100.0))
-        };
-        painter.rect_filled(
-            band(50.0),
-            0.0,
-            Color32::from_rgba_unmultiplied(80, 200, 120, 22),
-        );
-        painter.rect_filled(
-            band(25.0),
-            0.0,
-            Color32::from_rgba_unmultiplied(80, 200, 120, 30),
-        );
-        painter.hline(plot.x_range(), y_of(t), Stroke::new(1.5, GOOD));
-    }
-
-    let mut seg: Vec<Pos2> = Vec::new();
-    let mut prev_m: Option<f32> = None;
-    let flush = |seg: &mut Vec<Pos2>| {
-        if seg.len() > 1 {
-            painter.line(std::mem::take(seg), Stroke::new(2.0, ACCENT));
-        } else {
-            seg.clear();
-        }
-    };
-    for f in trace {
-        match f.hz {
-            Some(hz) => {
-                let m = hz_to_midi(hz);
-                if prev_m.is_some_and(|p| (p - m).abs() > 2.5) {
-                    flush(&mut seg);
-                }
-                prev_m = Some(m);
-                let y = y_of(m.clamp(y_lo, y_hi));
-                seg.push(Pos2::new(x_of(f.t), y));
-            }
-            None => {
-                prev_m = None;
-                flush(&mut seg);
-            }
-        }
-    }
-    flush(&mut seg);
-    if let Some(f) = trace.back()
-        && let Some(hz) = f.hz
-    {
-        let p = Pos2::new(x_of(f.t), y_of(hz_to_midi(hz).clamp(y_lo, y_hi)));
-        painter.circle_filled(p, 4.0, ACCENT);
-    }
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0, Color32::GRAY),
-        StrokeKind::Inside,
-    );
-}
-
-/// dB-over-time plot for the crescendo attempt (x = 0..duration).
-fn loudness_trace(ui: &mut egui::Ui, frames: &[Frame], start_t: f32, duration: f32) {
-    let (resp, painter) =
-        ui.allocate_painter(Vec2::new(ui.available_width(), 90.0), Sense::hover());
-    let rect = resp.rect;
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-    let plot = rect.shrink(4.0);
-    let (lo, hi) = (-60.0f32, 0.0f32);
-    let y_of = |db: f32| plot.bottom() - (db.clamp(lo, hi) - lo) / (hi - lo) * plot.height();
-    for db in [-48.0, -36.0, -24.0, -12.0] {
-        painter.hline(
-            plot.x_range(),
-            y_of(db),
-            Stroke::new(1.0, Color32::from_white_alpha(25)),
-        );
-        painter.text(
-            Pos2::new(plot.left() + 2.0, y_of(db)),
-            Align2::LEFT_BOTTOM,
-            format!("{db:.0} dB"),
-            FontId::monospace(10.0),
-            ui.visuals().weak_text_color(),
-        );
-    }
-    let pts: Vec<Pos2> = frames
-        .iter()
-        .filter(|f| f.hz.is_some())
-        .map(|f| {
-            Pos2::new(
-                plot.left() + ((f.t - start_t) / duration).clamp(0.0, 1.0) * plot.width(),
-                y_of(f.db),
-            )
+    fn app_with_user() -> VocalForgeApp {
+        let db = Db::open_in_memory().unwrap();
+        db.create_user(&UserInput {
+            name: "Ada".into(),
+            voice_type: Some("Tenor".into()),
+            notes: None,
         })
-        .collect();
-    if pts.len() > 1 {
-        painter.line(pts, Stroke::new(2.0, OK));
+        .unwrap();
+        VocalForgeApp::with_db(Some(db), "memory".into(), None)
     }
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0, Color32::GRAY),
-        StrokeKind::Inside,
-    );
+
+    /// Feed `secs` of synthetic frames at 100 fps from `from`, with a fresh `tick` each frame.
+    fn feed(app: &mut VocalForgeApp, from: f32, secs: f32, make: impl Fn(f32) -> Frame) -> f32 {
+        let mut t = from;
+        let end = from + secs;
+        while t < end {
+            app.ingest(make(t));
+            app.tick(t);
+            t += 0.01;
+        }
+        t
+    }
+
+    #[test]
+    fn greeting_and_day_labels() {
+        assert_eq!(greeting(7), "Good morning");
+        assert_eq!(greeting(13), "Good afternoon");
+        assert_eq!(greeting(21), "Good evening");
+        assert_eq!(greeting(2), "Still up");
+        // Wednesday (2): the last seven days are Thu..Wed.
+        assert_eq!(
+            day_labels(2, 7),
+            ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+        );
+        assert_eq!(day_labels(0, 3), ["Sat", "Sun", "Mon"]);
+        assert!(day_labels(0, 0).is_empty());
+    }
+
+    #[test]
+    fn attempt_lifecycle() {
+        let mut a = Attempt::default();
+        assert!(!a.active() && !a.advance(5.0));
+        a.begin(10.0, 2.5);
+        assert!(a.active() && a.phase == Phase::CountIn);
+        assert!(!a.advance(11.0));
+        assert!((a.elapsed(11.0) + 1.5).abs() < 1e-6);
+        assert!(a.advance(12.5), "starts exactly once");
+        assert!(!a.advance(13.0));
+        assert_eq!(a.phase, Phase::Running);
+    }
+
+    #[test]
+    fn cli_parsing() {
+        let p = |v: &[&str]| Cli::parse(v.iter().map(|s| s.to_string()));
+        assert_eq!(p(&[]).unwrap(), Cli::default());
+        assert!(p(&["--demo"]).unwrap().demo);
+        let t = p(&["--tour", "/tmp/x"]).unwrap();
+        assert!(t.demo && t.tour_dir.as_deref() == Some(std::path::Path::new("/tmp/x")));
+        assert!(p(&["--tour"]).is_err());
+        assert!(p(&["--nope"]).is_err());
+        assert!(p(&["-h"]).unwrap().help);
+    }
+
+    #[test]
+    fn startup_screen_depends_on_profile_count() {
+        let db = Db::open_in_memory().unwrap();
+        let app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        assert_eq!(app.screen, Screen::Welcome, "no profiles: onboarding");
+        let app = app_with_user();
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.current_user.is_some() && app.session_id.is_some());
+        // Two profiles: ask who is practising.
+        let db = Db::open_in_memory().unwrap();
+        for n in ["A", "B"] {
+            db.create_user(&UserInput {
+                name: n.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(app.current_user.is_none());
+    }
+
+    #[test]
+    fn hum_attempt_runs_scores_saves_and_updates_home_data() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Exercise(ExerciseKind::Humming));
+        let hz = midi_to_hz(app.hum.target_midi as f32);
+        let t = feed(&mut app, 0.0, 0.5, |t| Frame::unvoiced(t, -70.0));
+        app.start_hum();
+        assert_eq!(app.hum.att.phase, Phase::CountIn);
+        // Frames during the count-in are not recorded.
+        let t = feed(&mut app, t, COUNT_IN_SECS + 0.05, |t| {
+            Frame::voiced(t, hz, -25.0)
+        });
+        assert_eq!(app.hum.att.phase, Phase::Running);
+        assert!(
+            app.hum.frames.len() < 10,
+            "only the post-count-in tail: {}",
+            app.hum.frames.len()
+        );
+        let secs = app.hum.secs;
+        feed(&mut app, t, secs + 0.1, |t| Frame::voiced(t, hz, -25.0));
+        assert_eq!(app.hum.att.phase, Phase::Done);
+        let r = app.hum.result.as_ref().expect("scored");
+        assert!(
+            r.overall_score > 80.0,
+            "steady hum on target: {}",
+            r.overall_score
+        );
+        assert!(app.hum.att.saved_id.is_some() && app.hum.att.message.is_none());
+        let d = app.home_data().unwrap();
+        assert_eq!(d.done_today, ["humming"]);
+        assert_eq!(d.streaks.current, 1);
+        assert!(d.best["humming"] > 80.0);
+    }
+
+    #[test]
+    fn leaving_a_screen_cancels_and_never_saves() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Exercise(ExerciseKind::Crescendo));
+        let t = feed(&mut app, 0.0, 0.3, |t| Frame::unvoiced(t, -70.0));
+        app.start_crescendo();
+        feed(&mut app, t, COUNT_IN_SECS + 1.0, |t| {
+            Frame::voiced(t, 220.0, -20.0)
+        });
+        assert!(app.crescendo.att.active());
+        app.set_screen(Screen::Home);
+        assert_eq!(app.crescendo.att.phase, Phase::Idle);
+        assert!(app.crescendo.frames.is_empty());
+        // Time passes on another screen; nothing is saved behind the user's back.
+        feed(&mut app, 10.0, 12.0, |t| Frame::voiced(t, 220.0, -20.0));
+        let uid = app.current_user.unwrap();
+        assert!(
+            app.db
+                .as_ref()
+                .unwrap()
+                .recent_results(uid, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn switching_user_resets_results_and_history_is_per_user() {
+        let mut app = app_with_user();
+        let ada = app.current_user.unwrap();
+        let bob = app
+            .db
+            .as_ref()
+            .unwrap()
+            .create_user(&UserInput {
+                name: "Bob".into(),
+                voice_type: Some("Bass".into()),
+                notes: None,
+            })
+            .unwrap()
+            .id;
+        app.reload_users();
+        app.set_screen(Screen::Exercise(ExerciseKind::Humming));
+        let hz = midi_to_hz(app.hum.target_midi as f32);
+        let t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -70.0));
+        app.start_hum();
+        let secs = app.hum.secs;
+        feed(&mut app, t, COUNT_IN_SECS + secs + 0.3, |t| {
+            Frame::voiced(t, hz, -25.0)
+        });
+        assert!(app.hum.result.is_some());
+        app.select_user(Some(bob));
+        assert!(
+            app.hum.result.is_none(),
+            "Ada's result must not show under Bob"
+        );
+        assert_eq!(app.hum.target_midi, default_target_midi(Some("Bass")));
+        let db = app.db.as_ref().unwrap();
+        assert_eq!(db.recent_results(ada, 10).unwrap().len(), 1);
+        assert!(db.recent_results(bob, 10).unwrap().is_empty());
+        assert_eq!(
+            app.home_data().unwrap().streaks.current,
+            0,
+            "Bob has no streak"
+        );
+    }
+
+    #[test]
+    fn calibration_saves_per_user_and_applies_gate() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Settings);
+        assert_eq!(app.gate_db(), DEFAULT_GATE_DB);
+        let t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -60.0));
+        app.start_calibration();
+        // A noisy-ish room at about -52 dBFS.
+        feed(&mut app, t, 1.0 + CALIB_SECS + 0.2, |t| {
+            Frame::unvoiced(t, -52.0 + ((t * 50.0).sin() * 1.5))
+        });
+        assert_eq!(app.calib.att.phase, Phase::Done);
+        let c = app.calib.result.expect("measured");
+        assert!((c.noise_floor_db + 52.0).abs() < 2.0);
+        assert!(
+            app.gate_db() > -50.0 && app.gate_db() < -38.0,
+            "gate {}",
+            app.gate_db()
+        );
+        let uid = app.current_user.unwrap();
+        let stored = app.db.as_ref().unwrap().get_user(uid).unwrap().unwrap();
+        assert!(stored.gate_db.is_some() && stored.calibrated_at.is_some());
+        app.clear_calibration();
+        assert_eq!(app.gate_db(), DEFAULT_GATE_DB);
+        assert!(
+            app.db
+                .as_ref()
+                .unwrap()
+                .get_user(uid)
+                .unwrap()
+                .unwrap()
+                .gate_db
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn calibration_without_a_user_is_session_only() {
+        let db = Db::open_in_memory().unwrap();
+        let mut app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        app.save_calibration(NoiseCalibration {
+            noise_floor_db: -60.0,
+            gate_db: -48.0,
+            peak_db: -56.0,
+        });
+        assert_eq!(app.gate_db(), -48.0);
+        assert!(app.calib.message.as_deref().unwrap().contains("session"));
+    }
+
+    #[test]
+    fn pitch_match_game_plays_through() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Exercise(ExerciseKind::PitchMatch));
+        app.matching.rounds = 3;
+        let t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -70.0));
+        app.start_match();
+        assert_eq!(app.matching.targets.len(), 3);
+        let targets = app.matching.targets.clone();
+        // A singer who nails every note after a short delay in each round.
+        let mut t = t;
+        let mut guard = 0;
+        while app.matching.att.phase != Phase::Done && guard < 5_000 {
+            let round = app.matching.round.min(2);
+            let hz = midi_to_hz(targets[round] as f32);
+            let singing = app.matching.step == MatchStep::Sing && t - app.matching.step_t > 0.3;
+            let f = if singing {
+                Frame::voiced(t, hz, -22.0)
+            } else {
+                Frame::unvoiced(t, -70.0)
+            };
+            app.ingest(f);
+            app.tick(t);
+            t += 0.01;
+            guard += 1;
+        }
+        assert_eq!(app.matching.att.phase, Phase::Done, "game must end");
+        let r = app.matching.result.as_ref().expect("result");
+        assert_eq!(r.hits, 3);
+        assert!(r.overall_score > 70.0, "{}", r.overall_score);
+        assert!(app.matching.att.saved_id.is_some());
+    }
+
+    #[test]
+    fn silent_attempt_reports_instead_of_saving() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Exercise(ExerciseKind::LipTrill));
+        let t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -70.0));
+        app.start_trill();
+        feed(&mut app, t, COUNT_IN_SECS + 9.0, |t| {
+            Frame::unvoiced(t, -70.0)
+        });
+        assert_eq!(app.trill.att.phase, Phase::Done);
+        assert!(app.trill.result.is_none());
+        assert!(app.trill.att.message.is_some() && app.trill.att.saved_id.is_none());
+    }
+
+    #[test]
+    fn results_without_a_profile_explain_why_not_saved() {
+        let db = Db::open_in_memory().unwrap();
+        let mut app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        let err = app
+            .record(NewResult {
+                kind: "humming".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("profile"));
+    }
+
+    #[test]
+    fn trace_stays_bounded() {
+        let mut app = app_with_user();
+        feed(&mut app, 0.0, 40.0, |t| Frame::voiced(t, 200.0, -30.0));
+        app.trim_trace(40.0);
+        assert!(
+            app.trace.len() < ((TRACE_SECS + 1.0) * 100.0) as usize + 300,
+            "{}",
+            app.trace.len()
+        );
+        assert!(app.trace.first().unwrap().t >= 40.0 - TRACE_SECS - 3.0);
+    }
 }
