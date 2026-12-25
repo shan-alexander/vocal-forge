@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::notes::{cents_between, hz_to_midi, midi_to_hz};
-use crate::pitch::{Yin, rms, to_dbfs};
+use crate::pitch::{Yin, mean, rms_around, to_dbfs};
 use crate::spectrum::{Spectrum, hnr_from_clarity, resonance_score};
 
 /// One analysis frame (one hop of audio).
@@ -15,7 +15,8 @@ pub struct Frame {
     pub hz: Option<f32>,
     /// YIN clarity (0..1) of the estimate, 0 when unvoiced.
     pub clarity: f32,
-    /// Loudness of the hop in dBFS.
+    /// Loudness of the hop in dBFS, without any constant (DC) offset from the
+    /// microphone, so it can be compared with the gate.
     pub db: f32,
     /// Singer's-formant ratio (2–4 kHz vs the voice band) in dB, when voiced.
     pub ring_db: Option<f32>,
@@ -156,7 +157,9 @@ impl Tracker {
                 let excess = self.window.len() - frame_len;
                 self.window.drain(..excess);
             }
-            let db = to_dbfs(rms(chunk));
+            // The offset is taken from the longer pitch window: one hop can be
+            // shorter than a period of a low note, whose own mean is not zero.
+            let db = to_dbfs(rms_around(chunk, mean(&self.window)));
             let est = if self.window.len() == frame_len {
                 self.yin.detect(&self.window)
             } else {
@@ -434,6 +437,67 @@ mod tests {
             assert!((v - hz).abs() / hz < 0.01, "{v}");
         }
         assert!(frames.windows(2).all(|w| w[1].t > w[0].t));
+    }
+
+    /// The same sound with and without a constant offset reads equally loud, at
+    /// every kind of rate (48 kHz direct, 96 and 192 kHz decimated).
+    #[test]
+    fn loudness_ignores_a_dc_offset() {
+        for sr in [44_100u32, 48_000, 96_000, 192_000] {
+            for hz in [82.4f32, 220.0, 880.0] {
+                let tone = |offset: f32| -> Vec<Frame> {
+                    let x: Vec<f32> = (0..sr as usize / 2)
+                        .map(|i| {
+                            0.01 * (std::f32::consts::TAU * hz * i as f32 / sr as f32).sin()
+                                + offset
+                        })
+                        .collect();
+                    Tracker::new(sr).push(&x)
+                };
+                let (clean, offset) = (tone(0.0), tone(-0.05));
+                // -43 dBFS: a 0.01 sine. Skip the start, where the window is filling.
+                let level = mean_db(&clean[5..]);
+                assert!((level + 43.0).abs() < 0.3, "{sr} Hz, {hz}: {level}");
+                for (a, b) in clean.iter().zip(&offset) {
+                    assert!((a.db - b.db).abs() < 0.05, "{sr} Hz, {hz}: {a:?} {b:?}");
+                }
+            }
+        }
+        // Silence on such a microphone is silence.
+        let quiet = Tracker::new(48_000).push(&vec![0.05; 48_000]);
+        assert!(quiet.iter().all(|f| f.db < -90.0), "{:?}", quiet.last());
+    }
+
+    fn mean_db(frames: &[Frame]) -> f32 {
+        frames.iter().map(|f| f.db).sum::<f32>() / frames.len() as f32
+    }
+
+    /// Calibrating on a microphone with an offset must not set the gate above
+    /// the singer: the gate is compared with loudness that has it removed.
+    #[test]
+    fn a_soft_voice_is_heard_after_calibrating_with_a_dc_offset() {
+        let offset = 0.05f32;
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as f32 / u32::MAX as f32 - 0.5) * 0.002
+        };
+        let room: Vec<f32> = (0..SR).map(|_| noise() + offset).collect();
+        let c = crate::scoring::calibrate_noise(&run_tracker(&room)).unwrap();
+        assert!(c.gate_db < -50.0, "{c:?}");
+
+        let mut tr = Tracker::new(SR);
+        tr.set_gate_db(c.gate_db);
+        let voice: Vec<f32> = (0..SR)
+            .map(|i| {
+                0.03 * (std::f32::consts::TAU * 196.0 * i as f32 / SR as f32).sin()
+                    + noise()
+                    + offset
+            })
+            .collect();
+        let frames = tr.push(&voice);
+        let heard = frames.iter().filter(|f| f.hz.is_some()).count();
+        assert!(heard * 10 > frames.len() * 9, "{heard} of {}", frames.len());
     }
 
     #[test]
