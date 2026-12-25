@@ -48,6 +48,8 @@ pub enum DemoMode {
     Steady,
     /// Unpitched breath noise that fades in/out with the gate (breathing exercise).
     Hiss,
+    /// One soft-loud-soft swell per cycle (the swell-and-fade exercise).
+    Arch,
 }
 
 impl DemoMode {
@@ -57,6 +59,7 @@ impl DemoMode {
             DemoMode::Swell => 0,
             DemoMode::Steady => 1,
             DemoMode::Hiss => 2,
+            DemoMode::Arch => 3,
         }
     }
 
@@ -65,6 +68,7 @@ impl DemoMode {
         match v {
             1 => DemoMode::Steady,
             2 => DemoMode::Hiss,
+            3 => DemoMode::Arch,
             _ => DemoMode::Swell,
         }
     }
@@ -171,6 +175,17 @@ impl DemoVoice {
                 let amp = 0.02 * 20f32.powf(pos / self.swell_secs);
                 self.voice(amp, pos, dt)
             }
+            DemoMode::Arch => {
+                let pos = (self.n as f64 / self.sample_rate as f64) as f32;
+                self.n += 1;
+                let x = pos / self.swell_secs;
+                if !self.gate || x >= 1.0 {
+                    return 0.0004 * self.white();
+                }
+                // About 18 dB up and down again, with soft edges.
+                let amp = 0.012 * 8f32.powf(1.0 - (2.0 * x - 1.0).abs());
+                self.voice(amp, pos, dt)
+            }
             DemoMode::Steady | DemoMode::Hiss => {
                 let target = if self.gate { 1.0 } else { 0.0 };
                 let step = dt / 0.03; // 30 ms fades
@@ -242,7 +257,12 @@ mod tests {
 
     #[test]
     fn mode_encoding_round_trips() {
-        for m in [DemoMode::Swell, DemoMode::Steady, DemoMode::Hiss] {
+        for m in [
+            DemoMode::Swell,
+            DemoMode::Steady,
+            DemoMode::Hiss,
+            DemoMode::Arch,
+        ] {
             assert_eq!(DemoMode::from_u32(m.to_u32()), m);
         }
         assert_eq!(DemoMode::from_u32(99), DemoMode::Swell);
