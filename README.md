@@ -40,7 +40,7 @@ singer.
 | Pitch range | Slide to your lowest and highest comfortable notes | Lowest and highest *held* notes (about 0.35 s within half a semitone) and the span |
 
 **Range training.** Nine low, high and whole-range exercises (scales and slides
-on vowels, hum, lip trill or a straw). Each starts inside your range and moves a
+on vowels, hum, lip trill or a straw), plus two control exercises. Each of the nine starts inside your range and moves a
 semitone after each clean round, at most 8 rounds, and your next session resumes
 just inside where you last sang cleanly. Two ranges are kept per singer, the
 notes *touched* and the notes held with *good quality*, shown on the piano strip
@@ -48,6 +48,11 @@ and day by day in History. The octave is strict here, and the microphone is
 ignored while the starting note plays. Quality is an uncalibrated guide, not a
 health check: see [docs/RANGE_TRAINING.md](docs/RANGE_TRAINING.md) for sources,
 rules and limits.
+
+The two control exercises stay on one comfortable note and never change a range.
+**Long soft ee** scores how steady and how long, not how loud, and remembers your
+best. **Swell and fade** looks for a smooth rise and fall on a steady pitch,
+comparing loudness only within that breath.
 
 Lip trill, humming and pitch match forgive singing the right note in a different
 octave. Every result is saved to the active singer's history; scores are stored

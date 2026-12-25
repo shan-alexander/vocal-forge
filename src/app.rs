@@ -962,7 +962,15 @@ impl VocalForgeApp {
                     let frac = ((now - state.step_t - 0.12) / secs).clamp(0.0, 1.0);
                     midi_to_hz(session.target_at(frac))
                 });
-                (DemoMode::Steady, singing, hz)
+                let swell = state.session.is_some_and(|session| {
+                    session.exercise.direction == crate::range::Direction::Swell
+                });
+                let mode = if swell {
+                    DemoMode::Arch
+                } else {
+                    DemoMode::Steady
+                };
+                (mode, singing, hz)
             }
             Screen::Exercise(ExerciseKind::Crescendo) => (
                 DemoMode::Swell,

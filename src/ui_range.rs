@@ -7,11 +7,13 @@ use crate::analysis::Frame;
 use crate::app::{Screen, VocalForgeApp};
 use crate::db::{NewResult, RangeDay};
 use crate::exercises::ExerciseKind;
+use crate::holds::{HOLD_GOOD_SECS, SwellReading};
 use crate::notes::{midi_name, midi_to_hz};
+use crate::quality::GOOD_PART;
 use crate::quality::NoteReading;
 use crate::range::{
-    Direction, EXERCISES, Ends, HIGHEST_NOTE, History, LAG_SECS, LOWEST_NOTE, ROUNDS,
-    RangeExercise, RoundReading, Session, Stage, middle_level, read_round,
+    CONTROL_ROUNDS, ControlReading, Direction, EXERCISES, Ends, HIGHEST_NOTE, History, LAG_SECS,
+    LOWEST_NOTE, RangeExercise, RoundReading, Session, Stage, middle_level, read_round,
 };
 use crate::scope::{self, Scope};
 use crate::theme::{self, TEXT_DIM, dim, display, section};
@@ -25,6 +27,10 @@ pub(crate) const CUE_TAIL_SECS: f32 = 0.3;
 pub(crate) const REST_SECS: f32 = 3.0;
 /// Longest a round waits for the speaker to open before going ahead silently.
 const SPEAKER_WAIT_SECS: f32 = 3.0;
+/// Silence after a soft hold that ends its round, so nobody waits out the clock.
+const HOLD_ENDED_SECS: f32 = 2.0;
+/// The soft-hold exercise, whose best is remembered per singer.
+const SOFT_HOLD: &str = "range_soft_hold_ee";
 
 /// The care reminder shown before and during a session.
 const CARE: &str = "Skip it if you're hoarse or tired. Stop if it hurts or feels tight. \
@@ -68,6 +74,8 @@ pub(crate) struct RangeTraining {
     pub message: Option<String>,
     history: Option<(&'static str, History)>,
     days: Option<Vec<RangeDay>>,
+    /// The singer's best saved soft hold, once looked up.
+    best_hold: Option<Option<f32>>,
 }
 
 impl RangeTraining {
@@ -181,7 +189,178 @@ fn note_card(ui: &mut egui::Ui, (midi, reading): (i32, NoteReading), judged: boo
     }
 }
 
+/// The saved form of a control session.
+fn control_result(session: &Session, rounds: &[RoundReading], demo: bool) -> NewResult {
+    let scores: Vec<f32> = rounds
+        .iter()
+        .map(|r| match r.control {
+            Some((_, ControlReading::Hold(n))) => {
+                n.quality.map_or(0.0, |q| (q.steadiness + q.length) / 2.0)
+            }
+            Some((_, ControlReading::Swell(Some(s)))) => (s.rise + s.fade + s.pitch) / 3.0,
+            _ => 0.0,
+        })
+        .collect();
+    NewResult {
+        kind: session.exercise.id.to_owned(),
+        completed: session.done(),
+        metrics: serde_json::json!({
+            "overall_score": scores.iter().sum::<f32>() / scores.len().max(1) as f32,
+            "rounds": rounds.len(),
+            "clean_rounds": rounds.iter().filter(|r| r.clean).count(),
+            "best_hold_secs": longest_hold(rounds),
+            "demo_input": demo,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Whether the singer held a note for at least a second and has now stopped.
+fn hold_has_ended(frames: &[Frame], now: f32) -> bool {
+    let first = frames.iter().find(|f| f.hz.is_some());
+    let last = frames.iter().rfind(|f| f.hz.is_some());
+    first
+        .zip(last)
+        .is_some_and(|(a, b)| b.t - a.t >= 1.0 && now - b.t >= HOLD_ENDED_SECS)
+}
+
+/// The longest steady soft hold among these rounds.
+fn longest_hold(rounds: &[RoundReading]) -> Option<f32> {
+    rounds
+        .iter()
+        .filter_map(|r| match r.control {
+            Some((_, ControlReading::Hold(n)))
+                if n.quality.is_some_and(|q| q.steadiness >= GOOD_PART) =>
+            {
+                Some(n.held_secs)
+            }
+            _ => None,
+        })
+        .reduce(f32::max)
+}
+
+fn swell_bars(ui: &mut egui::Ui, s: &SwellReading) {
+    part_bar(ui, "Swell, soft to louder", s.rise);
+    part_bar(ui, "Fade, back to soft", s.fade);
+    part_bar(ui, "Pitch staying put", s.pitch);
+    ui.label(dim(format!(
+        "Grew {:.0} dB and came back {:.0} dB (compared within this breath only). \
+         Pitch drifted {:.0} cents.",
+        s.rise_db, s.fall_db, s.drift_cents
+    )));
+}
+
+/// What one round of a control exercise showed.
+fn control_card(ui: &mut egui::Ui, note: i32, reading: ControlReading, best: Option<f32>) {
+    let title = |ui: &mut egui::Ui, verdict: &str| {
+        ui.label(
+            RichText::new(format!("{}: {verdict}", midi_name(note)))
+                .size(20.0)
+                .strong(),
+        );
+    };
+    match reading {
+        ControlReading::Hold(n) => {
+            let Some(q) = n.quality else {
+                title(ui, "not heard on this note");
+                return;
+            };
+            title(ui, &format!("held {:.1} s", n.held_secs));
+            part_bar(ui, "Steadiness", q.steadiness);
+            part_bar(ui, "Clarity", q.clarity);
+            part_bar(ui, "Length held", q.length);
+            ui.label(dim("Quieter is not marked down."));
+            if let Some(best) = best {
+                ui.label(dim(format!("Your best steady hold: {best:.1} s")));
+            }
+        }
+        ControlReading::Swell(Some(s)) => {
+            title(
+                ui,
+                if s.clean() {
+                    "swell and fade"
+                } else if s.rise_db < crate::holds::MIN_SWING_DB {
+                    "no clear swell yet"
+                } else if s.fall_db < crate::holds::MIN_SWING_DB {
+                    "no clear fade yet"
+                } else {
+                    "not smooth yet"
+                },
+            );
+            swell_bars(ui, &s);
+        }
+        ControlReading::Swell(None) => title(ui, "too little on this note to judge"),
+    }
+}
+
+/// One round of a control exercise on a summary line.
+fn control_line(midi: i32, reading: ControlReading) -> String {
+    let parts = match reading {
+        ControlReading::Hold(n) => n.quality.map(|q| {
+            format!(
+                "held {:.1} s, steady {:.0}, clear {:.0}",
+                n.held_secs, q.steadiness, q.clarity
+            )
+        }),
+        ControlReading::Swell(s) => s.map(|s| {
+            format!(
+                "swell {:.0}, fade {:.0}, pitch {:.0}",
+                s.rise, s.fade, s.pitch
+            )
+        }),
+    };
+    let parts = parts.unwrap_or_else(|| "too little to judge".to_owned());
+    format!("{}: {parts}", midi_name(midi))
+}
+
+/// The level of this breath, scaled to itself: there is no absolute loudness.
+fn level_trace(ui: &mut egui::Ui, frames: &[Frame], secs: f32) {
+    ui.label(dim("Your loudness, compared only with this breath"));
+    let size = Vec2::new(ui.available_width(), 90.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(6),
+        theme::STROKE.gamma_multiply(0.4),
+    );
+    let breath = crate::holds::one_breath(frames);
+    let voiced = || breath.iter().filter(|f| f.hz.is_some());
+    let (low, high) = voiced().fold((f32::MAX, f32::MIN), |(l, h), f| (l.min(f.db), h.max(f.db)));
+    // At least 20 dB from top to bottom, so a steady note looks steady.
+    let span = (high - low).max(20.0);
+    let points: Vec<Pos2> = voiced()
+        .map(|f| {
+            Pos2::new(
+                rect.left() + rect.width() * (f.t / secs).clamp(0.0, 1.0),
+                rect.bottom() - 6.0 - (rect.height() - 12.0) * (f.db - low) / span,
+            )
+        })
+        .collect();
+    p.add(egui::Shape::line(points, Stroke::new(2.5, theme::GOLD)));
+}
+
 impl VocalForgeApp {
+    fn saved_best_hold(&mut self) -> Option<f32> {
+        if self.range_training.best_hold.is_none() {
+            let best = match (&self.db, self.current_user) {
+                (Some(db), Some(user)) => db.best_hold(user, SOFT_HOLD).unwrap_or_default(),
+                _ => None,
+            };
+            self.range_training.best_hold = Some(best);
+        }
+        self.range_training.best_hold.flatten()
+    }
+
+    /// The best steady hold, counting the session on screen.
+    fn best_hold(&mut self) -> Option<f32> {
+        let now = longest_hold(&self.range_training.rounds);
+        self.saved_best_hold()
+            .into_iter()
+            .chain(now)
+            .reduce(f32::max)
+    }
+
     fn range_history_for_selected(&mut self) -> History {
         let id = self.range_training.exercise().id;
         if let Some((cached, history)) = self.range_training.history
@@ -281,7 +460,11 @@ impl VocalForgeApp {
                     input.restart_demo(session.exercise.contour.secs);
                 }
             }
-            RangeStep::Sing if since >= session.exercise.contour.secs + LAG_SECS => {
+            RangeStep::Sing
+                if since >= session.exercise.contour.secs + LAG_SECS
+                    || (session.exercise.direction == Direction::Hold
+                        && hold_has_ended(&self.range_training.frames, since)) =>
+            {
                 self.end_round(now);
             }
             RangeStep::Rest if since >= REST_SECS => {
@@ -355,6 +538,16 @@ impl VocalForgeApp {
             .iter()
             .map(|r| r.glide.as_ref().map_or(0.0, |g| g.overall_score))
             .collect();
+        if session.exercise.direction.is_control() {
+            // No range_results row: a control exercise never widens a range.
+            let result = control_result(session, &state.rounds, demo);
+            db.record_result(self.session_id.expect("set above"), &result)
+                .map_err(|e| format!("{e:#}"))?;
+            self.history = None;
+            self.home = None;
+            self.range_training.best_hold = None;
+            return Ok(());
+        }
         let result = NewResult {
             kind: session.exercise.id.to_owned(),
             lowest_hz: hz(state.touched.low),
@@ -424,15 +617,16 @@ impl VocalForgeApp {
     fn range_picker(&mut self, ui: &mut egui::Ui) {
         theme::card(ui, None, |ui| {
             ui.set_width(ui.available_width());
-            for (label, way) in [
-                ("Low notes", Direction::Down),
-                ("High notes", Direction::Up),
-                ("Whole range", Direction::Both),
+            for (label, ways) in [
+                ("Low notes", &[Direction::Down][..]),
+                ("High notes", &[Direction::Up]),
+                ("Whole range", &[Direction::Both]),
+                ("Soft control", &[Direction::Hold, Direction::Swell]),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_sized([110.0, 22.0], egui::Label::new(section(label)));
                     for (i, e) in EXERCISES.iter().enumerate() {
-                        if e.direction == way {
+                        if ways.contains(&e.direction) {
                             let chosen = self.range_training.selected == i;
                             if ui.selectable_label(chosen, e.contour.name).clicked() {
                                 self.range_training.selected = i;
@@ -450,8 +644,15 @@ impl VocalForgeApp {
         let way = exercise.direction;
         let resumes = (way.works_low() && history.last_clean.low.is_some())
             || (way.works_high() && history.last_clean.high.is_some());
-        let measured = (!way.works_low() || history.measured.low.is_some())
-            && (!way.works_high() || history.measured.high.is_some());
+        let measured = if way.is_control() {
+            history.comfortable().is_some()
+        } else {
+            (!way.works_low() || history.measured.low.is_some())
+                && (!way.works_high() || history.measured.high.is_some())
+        };
+        let best = (exercise.id == SOFT_HOLD)
+            .then(|| self.saved_best_hold())
+            .flatten();
         theme::card(ui, Some(theme::ACCENT), |ui| {
             ui.set_width(ui.available_width());
             ui.label(display(exercise.contour.name, 22.0));
@@ -471,17 +672,35 @@ impl VocalForgeApp {
                 Direction::Down => format!("lowest note {}", midi_name(low)),
                 Direction::Up => format!("highest note {}", midi_name(high)),
                 Direction::Both => format!("{} to {}", midi_name(low), midi_name(high)),
+                Direction::Hold | Direction::Swell => midi_name(low),
             };
             let why = if resumes {
                 "just inside where you last sang cleanly"
+            } else if way.is_control() && measured {
+                "well inside what you already sing"
             } else if measured {
                 "well inside your measured range"
             } else {
                 "from the start note below"
             };
-            ui.label(format!(
-                "Round 1 of up to {ROUNDS}: {first}, {why}. A semitone further after each clean round."
-            ));
+            if way.is_control() {
+                ui.label(format!(
+                    "{CONTROL_ROUNDS} rounds on {first}, {why}. The note never moves."
+                ));
+            } else {
+                ui.label(format!(
+                    "Round 1 of up to {}: {first}, {why}. A semitone further after each clean round.",
+                    plan.max_rounds()
+                ));
+            }
+            if exercise.id == SOFT_HOLD {
+                ui.label(dim(match best {
+                    Some(b) => format!("Your best steady hold: {b:.1} s"),
+                    None => format!(
+                        "Full marks for length at {HOLD_GOOD_SECS:.0} s. No need to run out of breath."
+                    ),
+                }));
+            }
             if !resumes && !measured {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("No range for you yet.");
@@ -533,7 +752,11 @@ impl VocalForgeApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(display(exercise.contour.name, 22.0));
-                ui.label(dim(format!("round {round} of up to {ROUNDS}")));
+                ui.label(dim(if exercise.direction.is_control() {
+                    format!("round {round} of {CONTROL_ROUNDS}")
+                } else {
+                    format!("round {round} of up to {}", session.max_rounds())
+                }));
                 if session.stage == Stage::Easy && !resting {
                     theme::chip(ui, "easy one to finish", theme::GREEN);
                 }
@@ -545,6 +768,10 @@ impl VocalForgeApp {
                     let clean = self.range_training.rounds.last().is_some_and(|r| r.clean);
                     let next = match (clean, session.stage) {
                         (_, Stage::Done) => "That was the last one.",
+                        (true, _) if exercise.direction.is_control() => "Clean. Same note again.",
+                        (false, _) if exercise.direction.is_control() => {
+                            "Same note again, no hurry."
+                        }
                         (true, Stage::Climb) => "Clean. Next one is a semitone further.",
                         (false, Stage::Retry) => "Not clean yet. Same note once more.",
                         (_, Stage::StepBack) => "Stepping back a semitone.",
@@ -580,17 +807,31 @@ impl VocalForgeApp {
                     root as f32 + bottom * scale - 4.0,
                     root as f32 + top * scale + 4.0,
                 ));
-                view.height = 250.0;
+                let swell = exercise.direction == Direction::Swell;
+                view.height = if swell { 160.0 } else { 250.0 };
                 scope::show(ui, &view, &mut self.fx);
-            } else if let Some(last) = self.range_training.rounds.last() {
+                if swell {
+                    level_trace(ui, &self.range_training.frames, secs);
+                }
+            } else if let Some(last) = self.range_training.rounds.last().cloned() {
+                if let Some((note, reading)) = last.control {
+                    let swell = exercise.direction == Direction::Swell;
+                    if swell {
+                        level_trace(ui, &self.range_training.frames, exercise.contour.secs);
+                    }
+                    let best = (!swell).then(|| self.best_hold()).flatten();
+                    control_card(ui, note, reading, best);
+                }
+                let last = Some(&last);
                 let judged = exercise.sound.judges_tone();
                 ui.horizontal_top(|ui| {
-                    for end in [last.low, last.high].into_iter().flatten() {
+                    for end in last.into_iter().flat_map(|l| [l.low, l.high]).flatten() {
                         ui.vertical(|ui| note_card(ui, end, judged));
                         ui.add_space(30.0);
                     }
                 });
-                if let Some(g) = &last.glide {
+                if exercise.direction.is_control() {
+                } else if let Some(g) = last.and_then(|l| l.glide.as_ref()) {
                     ui.label(dim(format!(
                         "Followed the pattern in the right octave {:.0}% of the time you sang.",
                         100.0 * g.on_contour_ratio
@@ -610,6 +851,10 @@ impl VocalForgeApp {
         let Some(session) = self.range_training.session else {
             return;
         };
+        let control = session.exercise.direction.is_control();
+        let best = (session.exercise.id == SOFT_HOLD)
+            .then(|| self.best_hold())
+            .flatten();
         let state = &self.range_training;
         let clean = state.rounds.iter().filter(|r| r.clean).count();
         let mut again = false;
@@ -624,8 +869,15 @@ impl VocalForgeApp {
             ui.label(format!(
                 "{clean} of {total} {word} clean. Rest before the next set."
             ));
-            ui.label(format!("Touched today: {}", span(state.touched)));
-            ui.label(format!("Good quality today: {}", span(state.good)));
+            if control {
+                ui.label("These work on control. Your two ranges are not changed.");
+                if let Some(best) = best {
+                    ui.label(format!("Your best steady hold: {best:.1} s"));
+                }
+            } else {
+                ui.label(format!("Touched today: {}", span(state.touched)));
+                ui.label(format!("Good quality today: {}", span(state.good)));
+            }
             for (i, r) in state.rounds.iter().enumerate() {
                 let notes: Vec<String> = [r.low, r.high]
                     .into_iter()
@@ -650,6 +902,10 @@ impl VocalForgeApp {
                         format!("{}: {parts}", midi_name(midi))
                     })
                     .collect();
+                let notes: Vec<String> = match r.control {
+                    Some((midi, reading)) => vec![control_line(midi, reading)],
+                    None => notes,
+                };
                 let mark = if r.clean { "clean" } else { "not yet" };
                 ui.label(dim(format!("{}. {mark} · {}", i + 1, notes.join(" · "))));
             }
@@ -804,7 +1060,12 @@ mod tests {
             *t += 0.01;
             let session = app.range_training.session.expect("running");
             let rel = *t - app.range_training.step_t;
-            app.ingest(Frame::voiced(*t, hz(&session, rel), -20.0));
+            let sung = hz(&session, rel);
+            app.ingest(if sung > 0.0 {
+                Frame::voiced(*t, sung, -20.0)
+            } else {
+                Frame::unvoiced(*t, -70.0)
+            });
             app.tick(*t);
         }
         panic!("step {step:?} never ended");
@@ -833,7 +1094,10 @@ mod tests {
                 _ => until_step_ends(&mut app, &mut t, |s, _| s.cue_hz()),
             }
         }
-        assert_eq!(app.range_training.rounds.len(), ROUNDS as usize);
+        assert_eq!(
+            app.range_training.rounds.len(),
+            crate::range::ROUNDS as usize
+        );
         assert_eq!(app.range_training.message.as_deref(), Some("Saved."));
         assert_eq!(app.range_training.good.low, Some(42));
         // Ann carries on a little inside her furthest clean note; Ben starts fresh.
@@ -845,6 +1109,11 @@ mod tests {
         app.select_user(Some(ann));
         assert_eq!(app.planned_range_session().unwrap().edges().0, 44);
         assert_eq!(app.range_days()[0].touched.low, Some(42));
+        // One good end alone is not a range to sit inside.
+        let db = app.db.as_ref().unwrap();
+        let history = db.range_history(ann, SOFT_HOLD).unwrap();
+        assert_eq!((history.good.low, history.good.high), (Some(42), None));
+        assert_eq!(history.comfortable(), None);
     }
 
     #[test]
@@ -867,5 +1136,45 @@ mod tests {
         app.finish_range_training();
         assert_eq!(app.range_training.step, RangeStep::Summary);
         assert!(app.range_days()[0].touched.low.is_some());
+    }
+
+    fn run_session(app: &mut VocalForgeApp, t: &mut f32, hz: impl Fn(&Session, f32) -> f32) {
+        app.start_range_training();
+        while app.range_training.step != RangeStep::Summary {
+            match app.range_training.step {
+                RangeStep::Sing => until_step_ends(app, t, &hz),
+                _ => until_step_ends(app, t, |s, _| s.cue_hz()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_soft_hold_ends_when_the_singer_stops_and_keeps_each_best() {
+        let mut app = app(&["Ann", "Ben"]);
+        let (ann, ben) = (app.users[0].id, app.users[1].id);
+        app.range_training.selected = EXERCISES.iter().position(|e| e.id == SOFT_HOLD).unwrap();
+        app.range_training.chosen = Some(55);
+        let mut t = 0.0;
+        app.ingest(Frame::unvoiced(t, -70.0));
+        // Six seconds of note, then silence.
+        run_session(
+            &mut app,
+            &mut t,
+            |s, rel| {
+                if rel < 6.0 { s.cue_hz() } else { 0.0 }
+            },
+        );
+        assert_eq!(app.range_training.rounds.len(), CONTROL_ROUNDS as usize);
+        assert_eq!(app.range_training.message.as_deref(), Some("Saved."));
+        // Each round: the cue, 6 s of note, 2 s of quiet, the rest.
+        assert!(t < 50.0, "three rounds did not wait out 20 s each: {t}");
+        let best = app.best_hold().expect("a hold");
+        assert!((best - 6.0).abs() < 0.3, "{best}");
+        assert!(app.range_days().is_empty(), "no range recorded");
+        app.range_training.reset();
+        app.select_user(Some(ben));
+        assert_eq!(app.best_hold(), None);
+        app.select_user(Some(ann));
+        assert_eq!(app.best_hold(), Some(best));
     }
 }

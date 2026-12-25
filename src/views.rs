@@ -54,6 +54,15 @@ pub(crate) fn range_text(lo: f64, hi: f64) -> String {
 pub(crate) fn result_detail(r: &ExerciseResult) -> String {
     let m = &r.metrics;
     let s = |k: &str| m.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    if let Some(e) = crate::range::exercise(&r.kind)
+        && e.direction.is_control()
+    {
+        let count = |k: &str| m.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+        return match m.get("best_hold_secs").and_then(|v| v.as_f64()) {
+            Some(secs) => format!("held {secs:.1} s"),
+            None => format!("{} of {} clean", count("clean_rounds"), count("rounds")),
+        };
+    }
     if crate::range::exercise(&r.kind).is_some() {
         let note = |key: &str| {
             let midi = m.pointer(key).and_then(|v| v.as_i64())?;

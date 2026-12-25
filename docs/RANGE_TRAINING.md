@@ -67,6 +67,17 @@ the PubMed abstract was read.
   (5-3-1 and 5-4-3-2-1 downwards, including on "foo"; pressing is the common
   fault at the bottom).
 
+- Voice Science, [Vocal Function Exercises](https://www.voicescience.org/sing/vocal-function/)
+  (a page for their own practice tool, describing Stemple's routine): its first
+  exercise is a sustained "ee" on one pitch, held as long and as steadily as
+  you can.
+- Voice Science, [Messa di voce](https://www.voicescience.org/lexicon/messa-di-voce/):
+  one pitch on one breath, from the softest voice to the loudest and smoothly
+  back. It reports Titze et al. (1999), six trained singers, where those using a
+  large loudness range tended to shorten the fade, and Köberlein et al. (2025),
+  ten professionally trained singers, where slower swells were more stable than
+  fast ones. We read these as described on that page, not in the papers.
+
 ## The exercises
 
 | Exercise | Trains | Pattern | Sing | Mainly from |
@@ -80,6 +91,8 @@ the PubMed abstract was read.
 | Five up and down on ee | high | 1-2-3-4-5-4-3-2-1, rest on 5 | "ee" | NATS |
 | Straw slide, low to high | both | slow slide across the range | straw | Titze, SOVT review |
 | Humming slide, high to low | both | slow slide across the range | hum | Titze, SOVT review |
+| Long soft ee | control | one note, held | "ee" | Vocal Function Exercises |
+| Swell and fade | control | one note, soft, louder, soft | "ah" | Messa di voce |
 
 Each is one entry in `EXERCISES` (`src/range.rs`).
 
@@ -102,6 +115,38 @@ starting comfortably and moving by half steps; none of it fixes these values.
   the pattern.
 - The octave is strict, unlike humming and lip trills elsewhere in the app.
 - The microphone is ignored while the starting note plays, and for 0.3 s after.
+
+## Soft holds and swell and fade
+
+These two work on control. The note stays put, three rounds, and **they never
+change either range**. The soft level, the moderate peak (the classical form goes
+to the loudest), the three rounds and every number below are our design choices,
+uncalibrated.
+
+**Which note.** The middle of your good-quality range if it spans at least four
+semitones, else the middle of your measured range, else the middle of what good
+range there is at both ends, else a note you pick.
+
+**Long soft ee.** The longest stretch within 50 cents of the note, in the exact
+octave. Steadiness, clarity and length are scored as below, with full length at
+5 s. **Loudness is not scored.** A clean hold needs steadiness of at least 50 and
+90 % of the 5 s. A round ends 2 s after you stop, or at 20 s. Your best steady
+hold is remembered (so it can't pass 20 s or so).
+
+**Swell and fade.** The longest single breath (gaps up to 0.2 s, at least 3 s),
+less 0.15 s at each end. It is split at its loudest point.
+
+| Part | Measured from | Needed for a clean round |
+| --- | --- | --- |
+| Rise and fall | change in level between the first and last fifth of each side | at least 5 dB each |
+| Swell and fade | the crescendo exercise's ramp score (size, full at 12 dB, and straightness), capped by evenness (correlation 0.6 scores 0, 0.95 scores 100); the fade is scored backwards | 50 each |
+| Pitch staying put | distance between the highest and lowest half-second average pitch: 15 cents or less is 100, 55 or more is 0 | 50 |
+
+Vibrato averages out of the pitch score. Levels are only compared within one
+breath, so no loudness is claimed. A microphone with automatic gain or noise
+suppression can flatten a swell. Sound below the calibrated noise gate is not
+heard at all, so a very soft voice may need a closer microphone or a new
+calibration. Vibrato does lower the hold's steadiness figure.
 
 ## How quality is worked out
 
