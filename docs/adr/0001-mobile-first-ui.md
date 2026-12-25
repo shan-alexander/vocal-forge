@@ -43,6 +43,13 @@ first platform it is built for.**
    pause/resume.
 5. **Android ships as a private, directly installed APK first.** An app store
    release is outside this decision.
+6. **Stay on `egui` (`eframe`).** Rather than rewriting into Slint, Tauri 2,
+   Dioxus, or UniFFI + Jetpack Compose, Vocal Forge keeps `egui` for the
+   mobile-first UI and Android trial build. Because `egui` has no built-in
+   Material 3 widgets, Material 3 patterns (touch targets, spacing, navigation)
+   will be approximated inside `egui`'s custom theming. Revisit only if the
+   real-phone trial shows a hard blocker (such as unusable text input or
+   accessibility).
 
 ## Consequences
 
@@ -80,9 +87,10 @@ first platform it is built for.**
 
 ## Open questions
 
-- **Is `egui` good enough on a phone?** It supports Android, but the on-screen
-  keyboard, accessibility and battery use need checking on a real device. If it
-  falls short, a different cross-platform UI framework gets its own ADR.
+- **Real-phone validation of `egui`.** The toolkit question is resolved in favor
+  of staying on `egui` (pending the real-phone trial). On-screen keyboard,
+  accessibility and battery use still need verification on a physical Android
+  device; a switch to another framework would require a new ADR.
 - **How do phones process microphone sound?** Automatic volume control or noise
   reduction could affect calibration and loudness scores.
 - **What happens to a session** when a call arrives, the screen locks or the user
