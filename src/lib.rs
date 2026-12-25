@@ -11,6 +11,7 @@ pub mod app;
 pub mod audio;
 pub mod db;
 pub mod exercises;
+pub mod holds;
 pub mod notes;
 pub mod pitch;
 pub mod quality;
