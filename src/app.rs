@@ -40,6 +40,11 @@ pub(crate) const MATCH_TOLERANCE_CENTS: f32 = 35.0;
 pub(crate) const MATCH_HOLD_SECS: f32 = 0.5;
 /// Seconds the reference note plays at the start of a round.
 pub(crate) const MATCH_LISTEN_SECS: f32 = 1.6;
+/// Seconds the reference note plays when the singer asks to hear it again.
+pub(crate) const MATCH_REPLAY_SECS: f32 = 1.2;
+/// Quiet time after the reference note before the microphone counts as the singer,
+/// so its fade-out and the speaker's delay aren't scored.
+pub(crate) const MATCH_TONE_TAIL_SECS: f32 = 0.1;
 /// Seconds a round waits for a hit before counting it a miss.
 pub(crate) const MATCH_SING_SECS: f32 = 9.0;
 /// Pause after a round (to show the result) before the next.
@@ -175,6 +180,8 @@ pub(crate) struct MatchState {
     pub step: MatchStep,
     pub step_t: f32,
     pub tracker: Option<MatchTracker>,
+    /// Audio clock until which a replayed reference note masks the microphone.
+    pub replay_until: f32,
     pub status: MatchStatus,
     pub outcomes: Vec<RoundOutcome>,
     pub result: Option<MatchResult>,
@@ -324,6 +331,7 @@ fn new_match(rounds: usize, seed: u32) -> MatchState {
         step: MatchStep::Listen,
         step_t: 0.0,
         tracker: None,
+        replay_until: f32::NEG_INFINITY,
         status: MatchStatus::Searching,
         outcomes: Vec::new(),
         result: None,
@@ -864,7 +872,14 @@ impl VocalForgeApp {
                     && self.matching.att.phase == Phase::Running
                     && let Some(t) = &mut self.matching.tracker
                 {
-                    self.matching.status = t.push(&f);
+                    // Through speakers the replayed note reaches the microphone dead on
+                    // pitch, so it must not count as singing. The round clock runs on.
+                    let heard = if f.t < self.matching.replay_until {
+                        Frame::unvoiced(f.t, f.db)
+                    } else {
+                        f
+                    };
+                    self.matching.status = t.push(&heard);
                 }
             }
             Screen::Settings if self.calib.att.phase == Phase::Running => {
@@ -1245,16 +1260,17 @@ impl VocalForgeApp {
         self.matching.status = MatchStatus::Searching;
         if let Some(&t) = self.matching.targets.get(self.matching.round) {
             self.set_tone(true, midi_to_hz(t as f32));
-            self.tone_until = Some(now + MATCH_LISTEN_SECS - 0.1);
+            self.tone_until = Some(now + MATCH_LISTEN_SECS - MATCH_TONE_TAIL_SECS);
         }
     }
 
-    /// Replay the reference note of the current round.
+    /// Replay the reference note of the current round. Nothing is scored while it sounds.
     pub(crate) fn replay_match_tone(&mut self) {
         if let Some(&t) = self.matching.targets.get(self.matching.round) {
-            let until = self.now() + 1.2;
+            let until = self.now() + MATCH_REPLAY_SECS;
             self.set_tone(true, midi_to_hz(t as f32));
             self.tone_until = Some(until);
+            self.matching.replay_until = until + MATCH_TONE_TAIL_SECS;
         }
     }
 
@@ -2010,6 +2026,39 @@ mod tests {
         assert_eq!(r.hits, 3);
         assert!(r.overall_score > 70.0, "{}", r.overall_score);
         assert!(app.matching.att.saved_id.is_some());
+    }
+
+    #[test]
+    fn replayed_reference_tone_does_not_score_as_singing() {
+        let mut app = app_with_user();
+        app.set_screen(Screen::Exercise(ExerciseKind::PitchMatch));
+        app.matching.rounds = 3;
+        let mut t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -70.0));
+        app.start_match();
+        while app.matching.step != MatchStep::Sing {
+            t = feed(&mut app, t, 0.01, |t| Frame::unvoiced(t, -70.0));
+        }
+        let hz = midi_to_hz(app.matching.targets[0] as f32);
+        t = feed(&mut app, t, 0.3, |t| Frame::unvoiced(t, -70.0));
+
+        // "Hear it again" through speakers: the microphone picks up the exact note.
+        app.replay_match_tone();
+        t = feed(&mut app, t, MATCH_REPLAY_SECS, |t| {
+            Frame::voiced(t, hz, -30.0)
+        });
+        assert_eq!(app.matching.step, MatchStep::Sing, "a speaker scored");
+        assert_eq!(app.matching.status, MatchStatus::Searching);
+        assert!(app.matching.outcomes.is_empty());
+
+        // The singer then has to hold the note for the full time, and the replay
+        // still counts towards how long the round took.
+        t = feed(&mut app, t, 0.2, |t| Frame::unvoiced(t, -70.0));
+        feed(&mut app, t, MATCH_HOLD_SECS + 0.05, |t| {
+            Frame::voiced(t, hz, -22.0)
+        });
+        let o = app.matching.outcomes.first().expect("round scored");
+        let secs = o.time_to_hit.expect("the singer locked on");
+        assert!((2.1..2.4).contains(&secs), "{secs}");
     }
 
     #[test]
