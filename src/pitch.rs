@@ -158,23 +158,32 @@ impl Yin {
     }
 }
 
-/// Root-mean-square amplitude of `samples` (0.0 for an empty slice).
-pub fn rms(samples: &[f32]) -> f32 {
+/// Mean of `samples` (0.0 for an empty slice).
+pub(crate) fn mean(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum: f32 = samples.iter().map(|s| s * s).sum();
-    (sum / samples.len() as f32).sqrt()
+    samples.iter().sum::<f32>() / samples.len() as f32
+}
+
+/// Root-mean-square amplitude of `samples` (0.0 for an empty slice).
+pub fn rms(samples: &[f32]) -> f32 {
+    rms_around(samples, 0.0)
 }
 
 /// RMS of `samples` after removing their mean, so a DC offset (common on cheap
 /// microphones) is not mistaken for sound.
 pub fn ac_rms(samples: &[f32]) -> f32 {
+    rms_around(samples, mean(samples))
+}
+
+/// RMS distance of `samples` from `center` (0.0 for an empty slice). For
+/// slices too short to give their own mean; see [`ac_rms`].
+pub(crate) fn rms_around(samples: &[f32], center: f32) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mean = samples.iter().sum::<f32>() / samples.len() as f32;
-    let sum: f32 = samples.iter().map(|s| (s - mean) * (s - mean)).sum();
+    let sum: f32 = samples.iter().map(|s| (s - center) * (s - center)).sum();
     (sum / samples.len() as f32).sqrt()
 }
 
