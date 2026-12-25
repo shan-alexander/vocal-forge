@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::range::{Ends, History};
+
 /// Environment variable that overrides the database location.
 pub const DB_ENV: &str = "VOCAL_FORGE_DB";
 
@@ -57,7 +59,35 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     ) WITHOUT ROWID;
     "#,
+    // v3: what range training heard beyond the touched notes, which stay in
+    // exercise_results. Notes are MIDI numbers.
+    r#"
+    CREATE TABLE range_results (
+        result_id   INTEGER PRIMARY KEY REFERENCES exercise_results(id) ON DELETE CASCADE,
+        good_low    INTEGER,
+        good_high   INTEGER,
+        clean_low   INTEGER,
+        clean_high  INTEGER
+    );
+    "#,
 ];
+
+/// One day of a singer's range: the notes reached, and the notes held with
+/// good quality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeDay {
+    /// UTC date, `YYYY-MM-DD`.
+    pub day: String,
+    /// Furthest notes reached.
+    pub touched: Ends,
+    /// Furthest notes held with good quality.
+    pub good: Ends,
+}
+
+/// The MIDI number nearest a stored frequency.
+fn midi_of(hz: Option<f64>) -> Option<i32> {
+    hz.map(|h| crate::notes::hz_to_midi(h as f32).round() as i32)
+}
 
 /// Latest schema version this build understands.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -487,6 +517,98 @@ impl Db {
              AND NOT EXISTS (SELECT 1 FROM exercise_results r WHERE r.session_id = sessions.id)",
             [user_id],
         )?)
+    }
+
+    // ---- range training --------------------------------------------------
+
+    /// Record a range-training session: `r` carries the touched notes like any
+    /// other result, `good` the notes held with good quality, and `clean` the
+    /// furthest notes of clean rounds, which the next session resumes from.
+    pub fn record_range_result(
+        &self,
+        session_id: i64,
+        r: &NewResult,
+        good: Ends,
+        clean: Ends,
+    ) -> Result<ExerciseResult> {
+        let tx = self.conn.unchecked_transaction()?;
+        let saved = self.record_result(session_id, r)?;
+        tx.execute(
+            "INSERT INTO range_results (result_id, good_low, good_high, clean_low, clean_high)              VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![saved.id, good.low, good.high, clean.low, clean.high],
+        )?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// What is known about one singer before they start the range exercise
+    /// `kind`: their latest Pitch range measurement, and where their clean
+    /// rounds last got to at each end.
+    pub fn range_history(&self, user_id: i64, kind: &str) -> Result<History> {
+        let measured = self
+            .conn
+            .query_row(
+                "SELECT r.lowest_hz, r.highest_hz FROM exercise_results r                  JOIN sessions s ON s.id = r.session_id                  WHERE s.user_id = ?1 AND r.kind = 'pitch_range' AND r.lowest_hz IS NOT NULL                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+                [user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .map_or(Ends::default(), |(lo, hi)| Ends {
+                low: midi_of(lo),
+                high: midi_of(hi),
+            });
+        // This exercise's own last clean note first, else any exercise's.
+        let last = |column: &str| -> Result<Option<i32>> {
+            Ok(self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT g.{column} FROM range_results g                          JOIN exercise_results r ON r.id = g.result_id                          JOIN sessions s ON s.id = r.session_id                          WHERE s.user_id = ?1 AND g.{column} IS NOT NULL                          ORDER BY r.kind = ?2 DESC, r.created_at DESC, r.id DESC LIMIT 1"
+                    ),
+                    params![user_id, kind],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        Ok(History {
+            measured,
+            last_clean: Ends {
+                low: last("clean_low")?,
+                high: last("clean_high")?,
+            },
+        })
+    }
+
+    /// A singer's range day by day, oldest first, from Pitch range and range
+    /// training results.
+    pub fn range_days(&self, user_id: i64) -> Result<Vec<RangeDay>> {
+        let mut st = self.conn.prepare(
+            "SELECT substr(r.created_at, 1, 10), r.lowest_hz, r.highest_hz,                     g.good_low, g.good_high              FROM exercise_results r JOIN sessions s ON s.id = r.session_id              LEFT JOIN range_results g ON g.result_id = r.id              WHERE s.user_id = ?1 AND (r.kind = 'pitch_range' OR g.result_id IS NOT NULL)              ORDER BY r.created_at, r.id",
+        )?;
+        let mut rows = st.query([user_id])?;
+        let mut days: Vec<RangeDay> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let day: String = row.get(0)?;
+            let touched = Ends {
+                low: midi_of(row.get(1)?),
+                high: midi_of(row.get(2)?),
+            };
+            let good = Ends {
+                low: row.get(3)?,
+                high: row.get(4)?,
+            };
+            if touched == Ends::default() && good == Ends::default() {
+                continue;
+            }
+            match days.last_mut().filter(|d| d.day == day) {
+                Some(d) => {
+                    d.touched.widen(touched);
+                    d.good.widen(good);
+                }
+                None => days.push(RangeDay { day, touched, good }),
+            }
+        }
+        Ok(days)
     }
 
     // ---- results ---------------------------------------------------------
@@ -1423,10 +1545,95 @@ mod tests {
         conn.execute("INSERT INTO users (name) VALUES ('Legacy')", [])
             .unwrap();
         let db = Db::init(conn).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         let u = db.list_users().unwrap().remove(0);
         assert_eq!((u.name.as_str(), u.gate_db), ("Legacy", None));
         db.set_calibration(u.id, Some((-60.0, -48.0))).unwrap();
         assert_eq!(db.get_setting("x").unwrap(), None);
+    }
+
+    fn singer(db: &Db, name: &str) -> (i64, i64) {
+        let u = db
+            .create_user(&UserInput {
+                name: name.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        (u.id, db.start_session(u.id).unwrap().id)
+    }
+
+    fn hz(midi: i32) -> Option<f64> {
+        Some(f64::from(crate::notes::midi_to_hz(midi as f32)))
+    }
+
+    fn low(n: i32) -> Ends {
+        Ends {
+            low: Some(n),
+            high: None,
+        }
+    }
+
+    fn range_row(db: &Db, session: i64, kind: &str, touched: i32, good: i32, clean: i32) {
+        let r = NewResult {
+            kind: kind.into(),
+            lowest_hz: hz(touched),
+            ..Default::default()
+        };
+        db.record_range_result(session, &r, low(good), low(clean))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_v2_database_keeps_its_results_and_gains_range_training() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, name, gate_db) VALUES (1, 'Legacy', -48.0);              INSERT INTO sessions (id, user_id) VALUES (1, 1);              INSERT INTO exercise_results (session_id, kind, lowest_hz, highest_hz, completed, metrics)              VALUES (1, 'pitch_range', 98.0, 392.0, 1, '{\"semitones\":24}');",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let old = db.recent_results(1, 5).unwrap();
+        assert_eq!((old.len(), old[0].highest_hz), (1, Some(392.0)));
+        assert_eq!(old[0].metrics["semitones"], 24);
+        let history = db.range_history(1, "range_five_down_ee").unwrap();
+        assert_eq!(
+            (history.measured.low, history.measured.high),
+            (Some(43), Some(67))
+        );
+        assert_eq!(history.last_clean, Ends::default());
+        assert_eq!(db.range_days(1).unwrap()[0].touched.low, Some(43));
+        range_row(&db, 1, "range_five_down_ee", 41, 42, 42);
+        assert_eq!(db.range_days(1).unwrap()[0].good.low, Some(42));
+    }
+
+    #[test]
+    fn each_singer_resumes_their_own_range_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("vf-range-{}", std::process::id()));
+        let path = dir.join("vf.sqlite3");
+        let (ann, ben) = {
+            let db = Db::open(&path).unwrap();
+            let ((ann, a), (ben, b)) = (singer(&db, "Ann"), singer(&db, "Ben"));
+            range_row(&db, a, "range_five_down_ee", 50, 52, 51);
+            range_row(&db, b, "range_five_down_ee", 38, 40, 39);
+            range_row(&db, a, "range_triad_down_foo", 53, 55, 54);
+            (ann, ben)
+        };
+        let db = Db::open(&path).unwrap();
+        let clean = |user, kind| db.range_history(user, kind).unwrap().last_clean.low;
+        assert_eq!(clean(ann, "range_five_down_ee"), Some(51));
+        assert_eq!(clean(ann, "range_triad_down_foo"), Some(54));
+        assert_eq!(clean(ben, "range_five_down_ee"), Some(39));
+        // An exercise new to a singer borrows their own latest, never another's.
+        assert_eq!(clean(ben, "range_sigh_down_hum"), Some(39));
+        assert_eq!(db.range_days(ben).unwrap()[0].touched.low, Some(38));
+        assert_eq!(db.range_days(ann).unwrap()[0].good.low, Some(52));
+        // Deleting a singer takes their range rows with them.
+        db.delete_user(ann).unwrap();
+        assert!(db.range_days(ann).unwrap().is_empty());
+        assert_eq!(clean(ben, "range_five_down_ee"), Some(39));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
