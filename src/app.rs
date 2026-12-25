@@ -52,6 +52,8 @@ pub(crate) enum Screen {
     Welcome,
     Home,
     Exercise(ExerciseKind),
+    /// Low and high range training.
+    Range,
     Profiles,
     History,
     Settings,
@@ -258,6 +260,7 @@ pub struct VocalForgeApp {
     pub(crate) range: RangeState,
     pub(crate) matching: MatchState,
     pub(crate) calib: CalibState,
+    pub(crate) range_training: crate::ui_range::RangeTraining,
 
     pub(crate) form: ProfileForm,
     pub(crate) confirm_delete: Option<i64>,
@@ -411,6 +414,7 @@ impl VocalForgeApp {
             range: new_range(),
             matching: new_match(MATCH_ROUNDS, 1),
             calib: new_calib(),
+            range_training: Default::default(),
             form: ProfileForm::default(),
             confirm_delete: None,
             history: None,
@@ -699,6 +703,10 @@ impl VocalForgeApp {
             t.set_gate_db(self.applied_gate);
             self.tracker = Some(t);
         }
+        let range_mode = self.screen == Screen::Range;
+        if let Some(t) = &mut self.tracker {
+            t.set_range_mode(range_mode);
+        }
         let samples = std::mem::take(&mut self.scratch);
         let frames = self.tracker.as_mut().expect("set above").push(&samples);
         self.scratch = samples;
@@ -743,6 +751,7 @@ impl VocalForgeApp {
 
     /// Drop in-flight recordings and stale results (without saving).
     pub(crate) fn cancel_attempts(&mut self) {
+        self.range_training.reset();
         self.crescendo = CrescendoState {
             att: Attempt::default(),
             frames: Vec::new(),
@@ -815,6 +824,7 @@ impl VocalForgeApp {
     /// Hand a frame to whichever exercise is recording on the current screen.
     pub(crate) fn route_frame(&mut self, f: Frame) {
         match self.screen {
+            Screen::Range => self.range_training_frame(f),
             Screen::Exercise(ExerciseKind::Crescendo)
                 if self.crescendo.att.phase == Phase::Running =>
             {
@@ -884,6 +894,7 @@ impl VocalForgeApp {
             self.set_tone(false, self.tone_hz);
         }
         match self.screen {
+            Screen::Range => self.tick_range_training(now),
             Screen::Exercise(ExerciseKind::Crescendo) => {
                 if self.crescendo.att.advance(now)
                     && let Some(i) = &self.input
@@ -942,6 +953,17 @@ impl VocalForgeApp {
             return;
         };
         let (mode, gate, hz) = match self.screen {
+            Screen::Range => {
+                let state = &self.range_training;
+                let singing = state.step == crate::ui_range::RangeStep::Sing;
+                let hz = state.session.map_or(220.0, |session| {
+                    let secs = session.exercise.contour.secs;
+                    // A tenth of a second behind the target, like a real singer.
+                    let frac = ((now - state.step_t - 0.12) / secs).clamp(0.0, 1.0);
+                    midi_to_hz(session.target_at(frac))
+                });
+                (DemoMode::Steady, singing, hz)
+            }
             Screen::Exercise(ExerciseKind::Crescendo) => (
                 DemoMode::Swell,
                 true,
@@ -1565,6 +1587,7 @@ impl eframe::App for VocalForgeApp {
                             Screen::Welcome => self.welcome(ui),
                             Screen::Home => self.home_screen(ui),
                             Screen::Exercise(k) => self.exercise(ui, k),
+                            Screen::Range => self.range_training_screen(ui),
                             Screen::Profiles => self.profiles(ui),
                             Screen::History => self.history_screen(ui),
                             Screen::Settings => self.settings(ui),
