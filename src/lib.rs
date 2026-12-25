@@ -13,6 +13,7 @@ pub mod db;
 pub mod exercises;
 pub mod notes;
 pub mod pitch;
+pub mod quality;
 pub mod ring;
 pub mod scope;
 pub mod scoring;
