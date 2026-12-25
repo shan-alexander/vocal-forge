@@ -963,6 +963,9 @@ impl VocalForgeApp {
             let (text, color) = match (running, self.matching.step) {
                 (false, _) => ("Hear a note, then sing it back".to_owned(), TEXT_DIM),
                 (true, MatchStep::Listen) => ("Listen…".to_owned(), theme::ACCENT),
+                (true, MatchStep::Sing) if now < self.matching.replay_until => {
+                    ("Listen…".to_owned(), theme::ACCENT)
+                }
                 (true, MatchStep::Sing) => (
                     format!("Sing {}", target.map_or("it".into(), midi_name)),
                     theme::TEAL,
