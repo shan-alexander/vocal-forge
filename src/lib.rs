@@ -23,4 +23,5 @@ pub mod synth;
 pub mod theme;
 pub mod tour;
 mod ui_exercises;
+mod ui_range;
 mod views;

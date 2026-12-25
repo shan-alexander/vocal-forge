@@ -14,6 +14,9 @@ use crate::theme::{self, TEXT, TEXT_DIM, dim, display, section};
 
 /// Human title for a stored exercise id.
 pub(crate) fn kind_title(id: &str) -> String {
+    if let Some(e) = crate::range::exercise(id) {
+        return format!("Range: {}", e.contour.name);
+    }
     ExerciseKind::from_id(id).map_or_else(|| id.to_owned(), |k| k.short().to_owned())
 }
 
@@ -51,6 +54,20 @@ pub(crate) fn range_text(lo: f64, hi: f64) -> String {
 pub(crate) fn result_detail(r: &ExerciseResult) -> String {
     let m = &r.metrics;
     let s = |k: &str| m.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    if crate::range::exercise(&r.kind).is_some() {
+        let note = |key: &str| {
+            let midi = m.pointer(key).and_then(|v| v.as_i64())?;
+            Some(crate::notes::midi_name(midi as i32))
+        };
+        let touched: Vec<String> = ["/touched/low", "/touched/high"]
+            .iter()
+            .filter_map(|k| note(k))
+            .collect();
+        if touched.is_empty() {
+            return String::new();
+        }
+        return format!("reached {}", touched.join(" and "));
+    }
     match ExerciseKind::from_id(&r.kind) {
         Some(ExerciseKind::PitchRange) => match (s("lowest_note"), s("highest_note")) {
             (Some(a), Some(b)) => format!("{a} to {b}"),
@@ -258,6 +275,8 @@ impl VocalForgeApp {
                 });
             });
             ui.add_space(16.0);
+            self.range_training_banner(ui);
+            ui.add_space(8.0);
             self.exercise_grid(ui, None);
             return;
         };
@@ -292,6 +311,8 @@ impl VocalForgeApp {
             self.plan_card(&mut cols[0], &data, plan_done);
             self.week_card(&mut cols[1], &data);
         });
+        ui.add_space(8.0);
+        self.range_training_banner(ui);
         ui.add_space(8.0);
         ui.label(section("Exercises"));
         self.exercise_grid(ui, Some(&data));
@@ -546,6 +567,20 @@ impl VocalForgeApp {
         }
     }
 
+    fn range_training_banner(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, Some(theme::TEAL), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Range training").clicked() {
+                    self.set_screen(Screen::Range);
+                }
+                ui.label(dim(
+                    "Low and high notes, a semitone at a time, from where you left off.",
+                ));
+            });
+        });
+    }
+
     fn range_card(&mut self, ui: &mut egui::Ui, data: &crate::app::HomeData) {
         theme::card(ui, None, |ui| {
             ui.set_width(ui.available_width());
@@ -564,13 +599,17 @@ impl VocalForgeApp {
                     }
                 }
             });
-            theme::piano_strip(
-                ui,
-                (36, 84),
-                range.map(|(a, b)| (hz_to_midi(a as f32), hz_to_midi(b as f32))),
-                None,
-                64.0,
-            );
+            // With range-training history, show both ranges; otherwise the
+            // Pitch range measurement on its own.
+            if !self.range_totals_strip(ui) {
+                theme::piano_strip(
+                    ui,
+                    (36, 84),
+                    range.map(|(a, b)| (hz_to_midi(a as f32), hz_to_midi(b as f32))),
+                    None,
+                    64.0,
+                );
+            }
         });
     }
 
@@ -836,6 +875,7 @@ impl VocalForgeApp {
             }
         });
         ui.add_space(10.0);
+        self.range_history_card(ui);
         ui.label(section("By exercise"));
         for k in ExerciseKind::ALL {
             let kstats = stats.by_kind.iter().find(|s| s.kind == k.id());
