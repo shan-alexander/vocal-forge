@@ -240,10 +240,10 @@ impl VocalForgeApp {
                 ui.label(display("Let's set you up", 24.0));
                 ui.label(dim("Your name keeps your progress, streaks and microphone calibration separate from anyone else who uses this computer."));
                 ui.add_space(8.0);
-                self.profile_fields(ui);
+                let entered = self.profile_fields(ui);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Let's go").clicked() {
+                    if theme::primary_button(ui, "Let's go").clicked() || entered {
                         self.submit_form();
                         if self.current_user.is_some() {
                             self.set_screen(Screen::Home);
@@ -615,18 +615,22 @@ impl VocalForgeApp {
 
     // ---- profiles ----------------------------------------------------------------------
 
-    /// Name / voice type / notes inputs shared by onboarding and the profile editor.
-    pub(crate) fn profile_fields(&mut self, ui: &mut egui::Ui) {
+    /// Name / voice type / notes inputs shared by onboarding and the profile
+    /// editor. Returns `true` when Enter was pressed in the name box.
+    pub(crate) fn profile_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut entered = false;
         egui::Grid::new("profile-form")
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
                 ui.label("Name");
-                ui.add(
+                let name = ui.add(
                     egui::TextEdit::singleline(&mut self.form.name)
+                        .id(egui::Id::unique("profile-name"))
                         .hint_text("What should we call you?")
                         .desired_width(240.0),
                 );
+                entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 ui.label("Voice type");
                 egui::ComboBox::from_id_salt("voice-type")
@@ -651,6 +655,7 @@ impl VocalForgeApp {
                 );
                 ui.end_row();
             });
+        entered
     }
 
     pub(crate) fn profiles(&mut self, ui: &mut egui::Ui) {
@@ -744,7 +749,7 @@ impl VocalForgeApp {
                     22.0,
                 ));
                 ui.add_space(4.0);
-                self.profile_fields(ui);
+                let entered = self.profile_fields(ui);
                 ui.horizontal(|ui| {
                     if theme::primary_button(
                         ui,
@@ -755,8 +760,13 @@ impl VocalForgeApp {
                         },
                     )
                     .clicked()
+                        || entered
                     {
                         self.submit_form();
+                        // A new singer is picked: go straight to practising.
+                        if editing.is_none() && self.form.error.is_none() {
+                            self.set_screen(Screen::Home);
+                        }
                     }
                     if editing.is_some() && theme::quiet_button(ui, "Cancel").clicked() {
                         self.form = ProfileForm::default();
@@ -1314,5 +1324,39 @@ mod tests {
             assert_eq!(result_detail(&row(k, json!({}))), "", "{k}");
             let _ = result_detail(&row(k, serde_json::Value::Null));
         }
+    }
+
+    #[test]
+    fn enter_in_the_name_box_creates_the_singer_and_goes_home() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let mut app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        let ctx = egui::Context::default();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |app: &mut VocalForgeApp, events: Vec<egui::Event>, focus: bool| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.welcome(ui);
+                if focus {
+                    let name = egui::Id::unique("profile-name");
+                    ui.ctx().memory_mut(|m| m.request_focus(name));
+                }
+            });
+            output.textures_delta.clear();
+        };
+        app.form.name = "Sean".into();
+        frame(&mut app, Vec::new(), true);
+        frame(&mut app, Vec::new(), false);
+        frame(&mut app, vec![enter], false);
+        assert_eq!(app.user().map(|u| u.name.as_str()), Some("Sean"));
+        assert_eq!(app.screen, Screen::Home);
     }
 }
