@@ -101,12 +101,13 @@ xvfb-run -a -s "-screen 0 1280x1200x24" cargo run -- --tour ./vocal-forge-notes
 ### Command line
 
 ```
-vocal-forge [--demo] [--tour DIR]
+vocal-forge [--demo] [--phone] [--tour DIR]
 ```
 
 `--demo` starts with the synthetic voice. `--tour DIR` runs a scripted walk
 through every screen with the demo voice and a temporary database, saving
-screenshots into `DIR`, then exits.
+screenshots into `DIR`, then exits. `--phone` opens a phone-sized window (390 x 844
+points), alone or with either of the others.
 
 ## Stack
 
