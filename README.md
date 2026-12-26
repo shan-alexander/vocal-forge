@@ -70,7 +70,8 @@ clarity. It is a rough, **uncalibrated** guide and is labelled that way.
 **Microphone calibration.** *Settings → Calibrate for your room* measures about
 three seconds of quiet and sets a loudness gate: `clamp(95th percentile + 8 dB,
 -70, -25)`. Sound under the gate is not treated as your voice. It is saved per
-singer (or for the session when no singer is selected).
+singer (or for the session when no singer is selected). With the demo voice on,
+the measurement is shown but not saved.
 
 **Devices and errors.** Choose the input and output device in Settings (saved).
 Opening devices never blocks the window; a missing or failing microphone shows
