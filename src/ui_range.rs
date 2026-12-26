@@ -597,6 +597,9 @@ impl VocalForgeApp {
             }
         });
         ui.label(RichText::new(CARE).color(theme::GOLD));
+        if self.is_demo() {
+            crate::ui_exercises::demo_note(ui);
+        }
         if self.current_user.is_none() {
             ui.label(dim("No singer selected: results won't be saved."));
         }

@@ -231,7 +231,8 @@ pub(crate) fn prepare(app: &mut VocalForgeApp, dir: PathBuf) {
 }
 
 /// A believable week of practice for the active singer: five days in a row ending
-/// yesterday, plus today's breathing and humming.
+/// yesterday, plus today's breathing and humming. It stands for the singer's own
+/// practice, so it is not marked as the demo voice's, which wouldn't count.
 fn seed_history(app: &mut VocalForgeApp) {
     // (days ago, kind, score)
     let mut rows: Vec<(u32, ExerciseKind, f64)> = Vec::new();
@@ -255,7 +256,7 @@ fn seed_history(app: &mut VocalForgeApp) {
         let new = NewResult {
             kind: kind.id().into(),
             completed: true,
-            metrics: json!({ "overall_score": score, "target_note": "G3", "demo_input": true }),
+            metrics: json!({ "overall_score": score, "target_note": "G3" }),
             resonance_score: (kind == ExerciseKind::Humming).then_some(score - 8.0),
             ..Default::default()
         };
@@ -277,6 +278,24 @@ fn seed_history(app: &mut VocalForgeApp) {
         && let Some(db) = &app.db
     {
         let _ = db.set_result_age(id, 3);
+    }
+    // Range training two days ago, so the range cards have both ranges to show.
+    let trained = NewResult {
+        kind: crate::range::EXERCISES[0].id.into(),
+        lowest_hz: Some(146.8),
+        highest_hz: Some(392.0),
+        completed: true,
+        metrics: json!({ "overall_score": 74.0, "touched": { "low": 50, "high": 67 } }),
+        ..Default::default()
+    };
+    let good = crate::range::Ends {
+        low: Some(50),
+        high: Some(67),
+    };
+    if let (Some(db), Some(session)) = (&app.db, app.session_id)
+        && let Ok(saved) = db.record_range_result(session, &trained, good, good)
+    {
+        let _ = db.set_result_age(saved.id, 2);
     }
 }
 

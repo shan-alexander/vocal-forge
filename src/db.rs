@@ -357,6 +357,8 @@ impl Db {
     }
 
     // ---- progress ----------------------------------------------------------
+    //
+    // Every query here leaves out the demo voice's results; see SUNG.
 
     /// Local calendar days (as day numbers) on which the user finished at least
     /// one exercise, oldest first, plus today's day number. Uses SQLite's
@@ -367,11 +369,11 @@ impl Db {
             [],
             |r| r.get(0),
         )?;
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(&format!(
             "SELECT DISTINCT CAST(julianday(date(r.created_at, 'localtime')) AS INTEGER) AS d \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 AND r.completed = 1 ORDER BY d",
-        )?;
+             WHERE s.user_id = ?1 AND {SUNG} AND r.completed = 1 ORDER BY d"
+        ))?;
         let days = st
             .query_map([user_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -389,11 +391,11 @@ impl Db {
     pub fn activity(&self, user_id: i64, n: usize) -> Result<Vec<u32>> {
         let (_, today) = self.practice_days(user_id)?;
         let mut counts = vec![0u32; n];
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(&format!(
             "SELECT CAST(julianday(date(r.created_at, 'localtime')) AS INTEGER) AS d, count(*) \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 AND r.completed = 1 GROUP BY d",
-        )?;
+             WHERE s.user_id = ?1 AND {SUNG} AND r.completed = 1 GROUP BY d"
+        ))?;
         for row in st.query_map([user_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))
         })? {
@@ -408,11 +410,11 @@ impl Db {
 
     /// Exercise kinds the user has completed today (local time).
     pub fn completed_today(&self, user_id: i64) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(&format!(
             "SELECT DISTINCT r.kind FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 AND r.completed = 1 \
-               AND date(r.created_at, 'localtime') = date('now', 'localtime')",
-        )?;
+             WHERE s.user_id = ?1 AND {SUNG} AND r.completed = 1 \
+               AND date(r.created_at, 'localtime') = date('now', 'localtime')"
+        ))?;
         Ok(st
             .query_map([user_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -421,15 +423,15 @@ impl Db {
     /// The last `limit` overall scores (from `metrics.overall_score`) for one
     /// exercise, oldest first: the data behind a sparkline.
     pub fn score_history(&self, user_id: i64, kind: &str, limit: usize) -> Result<Vec<f64>> {
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(&format!(
             "SELECT score FROM ( \
                SELECT json_extract(r.metrics, '$.overall_score') AS score, r.created_at, r.id \
                FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-               WHERE s.user_id = ?1 AND r.kind = ?2 \
+               WHERE s.user_id = ?1 AND {SUNG} AND r.kind = ?2 \
                  AND json_extract(r.metrics, '$.overall_score') IS NOT NULL \
                ORDER BY r.created_at DESC, r.id DESC LIMIT ?3) \
-             ORDER BY created_at, id",
-        )?;
+             ORDER BY created_at, id"
+        ))?;
         Ok(st
             .query_map(params![user_id, kind, limit as i64], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -448,10 +450,10 @@ impl Db {
     /// Best overall score per exercise kind for a user (kinds with no scored result are absent).
     pub fn best_scores(&self, user_id: i64) -> Result<std::collections::HashMap<String, f64>> {
         let mut st = self.conn.prepare(
-            "SELECT r.kind, max(json_extract(r.metrics, '$.overall_score')) \
+            &format!("SELECT r.kind, max(json_extract(r.metrics, '$.overall_score')) \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 AND json_extract(r.metrics, '$.overall_score') IS NOT NULL \
-             GROUP BY r.kind",
+             WHERE s.user_id = ?1 AND {SUNG} AND json_extract(r.metrics, '$.overall_score') IS NOT NULL \
+             GROUP BY r.kind"),
         )?;
         Ok(st
             .query_map([user_id], |r| {
@@ -463,9 +465,11 @@ impl Db {
     /// Lowest and highest *held* notes ever recorded by the pitch-range exercise.
     pub fn range_bounds(&self, user_id: i64) -> Result<(Option<f64>, Option<f64>)> {
         Ok(self.conn.query_row(
-            "SELECT min(r.lowest_hz), max(r.highest_hz) \
+            &format!(
+                "SELECT min(r.lowest_hz), max(r.highest_hz) \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 AND r.kind = 'pitch_range'",
+             WHERE s.user_id = ?1 AND {SUNG} AND r.kind = 'pitch_range'"
+            ),
             [user_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
@@ -548,7 +552,7 @@ impl Db {
         let measured = self
             .conn
             .query_row(
-                "SELECT r.lowest_hz, r.highest_hz FROM exercise_results r                  JOIN sessions s ON s.id = r.session_id                  WHERE s.user_id = ?1 AND r.kind = 'pitch_range' AND r.lowest_hz IS NOT NULL                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+                &format!("SELECT r.lowest_hz, r.highest_hz FROM exercise_results r                  JOIN sessions s ON s.id = r.session_id                  WHERE s.user_id = ?1 AND {SUNG} AND r.kind = 'pitch_range' AND r.lowest_hz IS NOT NULL                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1"),
                 [user_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -563,7 +567,7 @@ impl Db {
                 .conn
                 .query_row(
                     &format!(
-                        "SELECT g.{column} FROM range_results g                          JOIN exercise_results r ON r.id = g.result_id                          JOIN sessions s ON s.id = r.session_id                          WHERE s.user_id = ?1 AND g.{column} IS NOT NULL                          ORDER BY r.kind = ?2 DESC, r.created_at DESC, r.id DESC LIMIT 1"
+                        "SELECT g.{column} FROM range_results g                          JOIN exercise_results r ON r.id = g.result_id                          JOIN sessions s ON s.id = r.session_id                          WHERE s.user_id = ?1 AND {SUNG} AND g.{column} IS NOT NULL                          ORDER BY r.kind = ?2 DESC, r.created_at DESC, r.id DESC LIMIT 1"
                     ),
                     params![user_id, kind],
                     |r| r.get(0),
@@ -571,9 +575,11 @@ impl Db {
                 .optional()?)
         };
         let good = self.conn.query_row(
-            "SELECT MIN(g.good_low), MAX(g.good_high) FROM range_results g \
+            &format!(
+                "SELECT MIN(g.good_low), MAX(g.good_high) FROM range_results g \
              JOIN exercise_results r ON r.id = g.result_id \
-             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1",
+             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1 AND {SUNG}"
+            ),
             [user_id],
             |r| {
                 Ok(Ends {
@@ -596,8 +602,10 @@ impl Db {
     /// the results of the exercise `kind`.
     pub fn best_hold(&self, user_id: i64, kind: &str) -> Result<Option<f32>> {
         Ok(self.conn.query_row(
-            "SELECT MAX(json_extract(r.metrics, '$.best_hold_secs')) FROM exercise_results r \
-             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1 AND r.kind = ?2",
+            &format!(
+                "SELECT MAX(json_extract(r.metrics, '$.best_hold_secs')) FROM exercise_results r \
+             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1 AND {SUNG} AND r.kind = ?2"
+            ),
             params![user_id, kind],
             |r| r.get(0),
         )?)
@@ -607,7 +615,7 @@ impl Db {
     /// training results.
     pub fn range_days(&self, user_id: i64) -> Result<Vec<RangeDay>> {
         let mut st = self.conn.prepare(
-            "SELECT substr(r.created_at, 1, 10), r.lowest_hz, r.highest_hz,                     g.good_low, g.good_high              FROM exercise_results r JOIN sessions s ON s.id = r.session_id              LEFT JOIN range_results g ON g.result_id = r.id              WHERE s.user_id = ?1 AND (r.kind = 'pitch_range' OR g.result_id IS NOT NULL)              ORDER BY r.created_at, r.id",
+            &format!("SELECT substr(r.created_at, 1, 10), r.lowest_hz, r.highest_hz,                     g.good_low, g.good_high              FROM exercise_results r JOIN sessions s ON s.id = r.session_id              LEFT JOIN range_results g ON g.result_id = r.id              WHERE s.user_id = ?1 AND {SUNG} AND (r.kind = 'pitch_range' OR g.result_id IS NOT NULL)              ORDER BY r.created_at, r.id"),
         )?;
         let mut rows = st.query([user_id])?;
         let mut days: Vec<RangeDay> = Vec::new();
@@ -692,14 +700,17 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Bests and completion counts for the history view.
+    /// Bests and completion counts for the history view. Demo-voice results, and
+    /// sessions with nothing else in them, are left out.
     pub fn user_stats(&self, user_id: i64) -> Result<UserStats> {
         let (sessions, results, lo, hi, res) = self.conn.query_row(
-            "SELECT \
-               (SELECT count(*) FROM sessions WHERE user_id = ?1), \
+            &format!("SELECT \
+               (SELECT count(*) FROM sessions p WHERE p.user_id = ?1 AND ( \
+                 NOT EXISTS (SELECT 1 FROM exercise_results r WHERE r.session_id = p.id) \
+                 OR EXISTS (SELECT 1 FROM exercise_results r WHERE r.session_id = p.id AND {SUNG}))), \
                count(r.id), min(r.lowest_hz), max(r.highest_hz), max(r.resonance_score) \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1",
+             WHERE s.user_id = ?1 AND {SUNG}"),
             [user_id],
             |r| {
                 Ok((
@@ -711,11 +722,11 @@ impl Db {
                 ))
             },
         )?;
-        let mut st = self.conn.prepare(
+        let mut st = self.conn.prepare(&format!(
             "SELECT r.kind, count(*), sum(r.completed), max(r.created_at) \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.user_id = ?1 GROUP BY r.kind ORDER BY r.kind",
-        )?;
+             WHERE s.user_id = ?1 AND {SUNG} GROUP BY r.kind ORDER BY r.kind"
+        ))?;
         let by_kind = st
             .query_map([user_id], |r| {
                 Ok(KindStats {
@@ -803,6 +814,14 @@ fn sane_hz(hz: Option<f64>) -> Option<f64> {
 
 /// Longest profile name accepted, in characters.
 pub const MAX_NAME_CHARS: usize = 60;
+
+/// Keeps a query to what the singer really sang. The demo voice's results stay
+/// in the history list, but nothing that measures progress may count them: not
+/// bests, streaks or today's list, and above all not the singer's range, which
+/// picks the notes they are asked to sing.
+///
+/// Needs the results table as `r`. Results without the flag count as sung.
+const SUNG: &str = "json_extract(r.metrics, '$.demo_input') IS NOT 1";
 
 const RESULT_SELECT: &str = "SELECT r.id, r.session_id, r.kind, r.lowest_hz, r.highest_hz, \
      r.resonance_score, r.completed, r.metrics, r.created_at FROM exercise_results r";
@@ -938,6 +957,67 @@ mod tests {
         assert!(db.best_scores(u.id + 1).unwrap().is_empty());
     }
     use serde_json::json;
+
+    #[test]
+    fn the_demo_voice_is_listed_but_never_counts_as_progress() {
+        let db = db();
+        let ann = alice(&db);
+        // The same practice twice: once by the demo voice, once by the singer.
+        let practise = |demo: bool, score: f64, lo: f64, hi: f64, notes: (i32, i32)| {
+            let s = db.start_session(ann.id).unwrap();
+            let result = |kind: &str| NewResult {
+                kind: kind.into(),
+                lowest_hz: Some(lo),
+                highest_hz: Some(hi),
+                resonance_score: Some(score),
+                completed: true,
+                metrics: json!({
+                    "overall_score": score, "best_hold_secs": score / 10.0, "demo_input": demo,
+                }),
+            };
+            db.record_result(s.id, &result("humming")).unwrap();
+            db.record_result(s.id, &result("pitch_range")).unwrap();
+            let ends = Ends {
+                low: Some(notes.0),
+                high: Some(notes.1),
+            };
+            db.record_range_result(s.id, &result("range_five_down_ee"), ends, ends)
+                .unwrap();
+        };
+
+        practise(true, 99.0, 80.0, 900.0, (40, 81));
+        assert_eq!(db.streaks(ann.id).unwrap(), Streaks::default());
+        assert_eq!(db.activity(ann.id, 2).unwrap(), [0, 0]);
+        assert!(db.completed_today(ann.id).unwrap().is_empty());
+        assert!(db.best_scores(ann.id).unwrap().is_empty());
+        assert!(db.score_history(ann.id, "humming", 9).unwrap().is_empty());
+        assert_eq!(db.range_bounds(ann.id).unwrap(), (None, None));
+        assert!(db.range_days(ann.id).unwrap().is_empty());
+        assert_eq!(db.best_hold(ann.id, "humming").unwrap(), None);
+        let history = db.range_history(ann.id, "range_five_down_ee").unwrap();
+        assert_eq!(history, History::default());
+        assert_eq!(db.user_stats(ann.id).unwrap(), UserStats::default());
+
+        practise(false, 60.0, 130.0, 400.0, (50, 65));
+        assert_eq!(db.streaks(ann.id).unwrap().current, 1);
+        assert_eq!(db.activity(ann.id, 2).unwrap(), [0, 3]);
+        assert_eq!(db.completed_today(ann.id).unwrap().len(), 3);
+        assert_eq!(db.best_scores(ann.id).unwrap()["humming"], 60.0);
+        assert_eq!(db.score_history(ann.id, "humming", 9).unwrap(), [60.0]);
+        assert_eq!(db.range_bounds(ann.id).unwrap(), (Some(130.0), Some(400.0)));
+        assert_eq!(db.range_days(ann.id).unwrap()[0].good.low, Some(50));
+        assert_eq!(db.best_hold(ann.id, "humming").unwrap(), Some(6.0));
+        let history = db.range_history(ann.id, "range_five_down_ee").unwrap();
+        assert_eq!((history.good.low, history.good.high), (Some(50), Some(65)));
+        assert_eq!(history.last_clean, history.good);
+        let stats = db.user_stats(ann.id).unwrap();
+        assert_eq!((stats.sessions, stats.results), (1, 3));
+        assert_eq!(stats.best_resonance, Some(60.0));
+        assert!(stats.by_kind.iter().all(|k| k.attempts == 1));
+
+        // Nothing is hidden or deleted: the list still shows all six.
+        assert_eq!(db.recent_results(ann.id, 10).unwrap().len(), 6);
+    }
 
     fn db() -> Db {
         Db::open_in_memory().unwrap()
