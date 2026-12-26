@@ -163,6 +163,77 @@ pub fn section(text: &str) -> RichText {
         .color(TEXT_DIM)
 }
 
+// ---- phone and wide layouts ------------------------------------------------------
+
+/// Below this width, in points, a screen uses its phone layout: one column.
+///
+/// Phones held upright are about 360 to 430 points wide.
+pub const PHONE_MAX_WIDTH: f32 = 640.0;
+
+/// Whether the space left in `ui` calls for the phone layout.
+///
+/// Ask before adding anything to a row, which uses the space up.
+///
+/// ```
+/// use eframe::egui::{self, vec2, Rect, Pos2, RawInput};
+/// use vocal_forge::theme::is_phone;
+///
+/// let narrow_at = |width: f32| {
+///     let mut narrow = false;
+///     let input = RawInput {
+///         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+///         ..Default::default()
+///     };
+///     let mut out = egui::Context::default().run_ui(input, |ui| narrow = is_phone(ui));
+///     out.textures_delta.clear();
+///     narrow
+/// };
+/// assert!(narrow_at(390.0));
+/// assert!(!narrow_at(1180.0));
+/// ```
+pub fn is_phone(ui: &Ui) -> bool {
+    ui.available_width() < PHONE_MAX_WIDTH
+}
+
+/// Two parts of a screen: side by side when there is room, otherwise the second
+/// below the first.
+///
+/// `add` is called once for each part, with 0 and then 1.
+///
+/// ```
+/// use eframe::egui::{self, vec2, Rect, Pos2, RawInput};
+/// use vocal_forge::theme::two_up;
+///
+/// let lefts_at = |width: f32| {
+///     let mut lefts = [0.0; 2];
+///     let input = RawInput {
+///         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+///         ..Default::default()
+///     };
+///     let mut out = egui::Context::default().run_ui(input, |ui| {
+///         two_up(ui, |ui, part| lefts[part] = ui.label("part").rect.left());
+///     });
+///     out.textures_delta.clear();
+///     lefts
+/// };
+/// let [first, second] = lefts_at(390.0);
+/// assert_eq!(first, second);
+/// let [first, second] = lefts_at(1180.0);
+/// assert!(second > first + 500.0);
+/// ```
+pub fn two_up(ui: &mut Ui, mut add: impl FnMut(&mut Ui, usize)) {
+    if is_phone(ui) {
+        add(ui, 0);
+        add(ui, 1);
+    } else {
+        ui.columns(2, |cols| {
+            for (part, ui) in cols.iter_mut().enumerate() {
+                add(ui, part);
+            }
+        });
+    }
+}
+
 // ---- containers ------------------------------------------------------------------
 
 /// A rounded card. `accent` tints the border.
