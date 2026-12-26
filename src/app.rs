@@ -1385,6 +1385,13 @@ impl VocalForgeApp {
             return;
         };
         self.calib.result = Some(c);
+        if self.is_demo() {
+            // Its noise is made up, and a gate set from it would outlast the demo voice.
+            self.calib.message = Some(
+                "Not saved: this is the demo voice's made-up room. Switch to your microphone to measure yours.".into(),
+            );
+            return;
+        }
         self.save_calibration(c);
     }
 
@@ -2021,6 +2028,38 @@ mod tests {
                 .gate_db
                 .is_none()
         );
+    }
+
+    #[test]
+    fn calibrating_with_the_demo_voice_changes_no_gate() {
+        for singer in [true, false] {
+            let mut app = app_with_user();
+            let uid = app.current_user.unwrap();
+            // What the singer measured earlier with a real microphone.
+            app.save_calibration(NoiseCalibration {
+                noise_floor_db: -60.0,
+                gate_db: -48.0,
+                peak_db: -56.0,
+            });
+            if !singer {
+                app.select_user(None);
+            }
+            let gate = app.gate_db();
+            app.use_demo_input();
+            app.set_screen(Screen::Settings);
+            let t = feed(&mut app, 0.0, 0.2, |t| Frame::unvoiced(t, -70.0));
+            app.start_calibration();
+            feed(&mut app, t, 1.0 + CALIB_SECS + 0.2, |t| {
+                Frame::unvoiced(t, -70.0)
+            });
+
+            assert!(app.calib.result.is_some(), "the measurement is still shown");
+            assert_eq!(app.gate_db(), gate);
+            assert_eq!(app.session_gate, None);
+            let stored = app.db.as_ref().unwrap().get_user(uid).unwrap().unwrap();
+            assert_eq!(stored.gate_db, Some(-48.0));
+            assert!(app.calib.message.as_deref().unwrap().contains("Not saved"));
+        }
     }
 
     #[test]

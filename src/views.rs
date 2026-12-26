@@ -1129,6 +1129,11 @@ impl VocalForgeApp {
                 }
             }
             let phase = self.calib.att.phase;
+            if self.is_demo() && phase != Phase::Done {
+                ui.label(dim(
+                    "Demo voice: this shows how measuring works, but nothing is saved.",
+                ));
+            }
             let now = self.now();
             match phase {
                 Phase::Idle | Phase::Done => {
