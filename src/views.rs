@@ -113,6 +113,65 @@ pub(crate) fn result_detail(r: &ExerciseResult) -> String {
     }
 }
 
+/// A result's score as text, coloured by how good it is.
+fn score_text(r: &ExerciseResult) -> RichText {
+    match r.metrics.get("overall_score").and_then(|v| v.as_f64()) {
+        Some(s) => RichText::new(format!("{s:.0}"))
+            .strong()
+            .color(theme::score_color(s as f32)),
+        None => dim("—"),
+    }
+}
+
+/// Recent results as a table, for a wide window.
+fn recent_table(ui: &mut egui::Ui, results: &[ExerciseResult]) {
+    egui::Grid::new("recent")
+        .num_columns(5)
+        .spacing([22.0, 8.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for h in ["When (UTC)", "Exercise", "Score", "Done", "Details"] {
+                ui.label(section(h));
+            }
+            ui.end_row();
+            for r in results {
+                ui.label(fmt_ts(&r.created_at));
+                ui.label(result_title(r));
+                ui.label(score_text(r));
+                ui.label(if r.completed {
+                    RichText::new("yes").color(theme::GREEN)
+                } else {
+                    dim("partly")
+                });
+                ui.label(dim(result_detail(r)));
+                ui.end_row();
+            }
+        });
+}
+
+/// Recent results as two or three lines each, for a narrow window: the same facts as
+/// [`recent_table`], with nothing past the edge.
+fn recent_list(ui: &mut egui::Ui, results: &[ExerciseResult]) {
+    for (i, r) in results.iter().enumerate() {
+        if i > 0 {
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(result_title(r)).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(score_text(r));
+            });
+        });
+        let when = fmt_ts(&r.created_at);
+        let partly = if r.completed { "" } else { " · partly done" };
+        ui.label(dim(format!("{when} UTC{partly}")));
+        let detail = result_detail(r);
+        if !detail.is_empty() {
+            ui.label(dim(detail));
+        }
+    }
+}
+
 impl VocalForgeApp {
     // ---- who's practising -------------------------------------------------------------
 
@@ -325,9 +384,9 @@ impl VocalForgeApp {
         ui.label(RichText::new(line).size(16.0).color(TEXT_DIM));
         ui.add_space(12.0);
 
-        ui.columns(2, |cols| {
-            self.plan_card(&mut cols[0], &data, plan_done);
-            self.week_card(&mut cols[1], &data);
+        theme::two_up(ui, |ui, part| match part {
+            0 => self.plan_card(ui, &data, plan_done),
+            _ => self.week_card(ui, &data),
         });
         ui.add_space(8.0);
         self.range_training_banner(ui);
@@ -490,7 +549,12 @@ impl VocalForgeApp {
 
     fn exercise_grid(&mut self, ui: &mut egui::Ui, data: Option<&crate::app::HomeData>) {
         let w = ui.available_width();
-        let cols = if w >= 900.0 { 3 } else { 2 };
+        // One card across a phone needs less height for its text.
+        let (cols, card_h) = match w {
+            _ if theme::is_phone(ui) => (1, 150.0),
+            _ if w >= 900.0 => (3, 178.0),
+            _ => (2, 178.0),
+        };
         let gap = 14.0;
         let card_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
         let time = ui.input(|i| i.time);
@@ -500,7 +564,7 @@ impl VocalForgeApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &k in chunk {
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(card_w, 178.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                     let color = theme::kind_color(k);
                     let hot = resp.hovered();
                     let lift = ui
@@ -588,7 +652,7 @@ impl VocalForgeApp {
     fn range_training_banner(&mut self, ui: &mut egui::Ui) {
         theme::card(ui, Some(theme::TEAL), |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, "Range training").clicked() {
                     self.set_screen(Screen::Range);
                 }
@@ -606,7 +670,7 @@ impl VocalForgeApp {
                 (Some(lo), Some(hi)) if hi > lo => Some((lo, hi)),
                 _ => None,
             };
-            ui.horizontal(|ui| match range {
+            ui.horizontal_wrapped(|ui| match range {
                 Some((lo, hi)) => {
                     ui.label(RichText::new(range_text(lo, hi)).size(18.0).strong());
                 }
@@ -637,6 +701,8 @@ impl VocalForgeApp {
     /// editor. Returns `true` when Enter was pressed in the name box.
     pub(crate) fn profile_fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut entered = false;
+        // Room for the labels beside the boxes.
+        let field_w = (ui.available_width() - 92.0).clamp(120.0, 240.0);
         egui::Grid::new("profile-form")
             .num_columns(2)
             .spacing([12.0, 10.0])
@@ -646,14 +712,14 @@ impl VocalForgeApp {
                     egui::TextEdit::singleline(&mut self.form.name)
                         .id(egui::Id::unique("profile-name"))
                         .hint_text("What should we call you?")
-                        .desired_width(240.0),
+                        .desired_width(field_w),
                 );
                 entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 ui.label("Voice type");
                 egui::ComboBox::from_id_salt("voice-type")
                     .selected_text(self.form.voice_type.as_deref().unwrap_or("Not sure"))
-                    .width(240.0)
+                    .width(field_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.form.voice_type, None, "Not sure");
                         for (v, m) in VOICE_TYPES {
@@ -669,7 +735,7 @@ impl VocalForgeApp {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.form.notes)
                         .desired_rows(2)
-                        .desired_width(240.0),
+                        .desired_width(field_w),
                 );
                 ui.end_row();
             });
@@ -686,114 +752,131 @@ impl VocalForgeApp {
             return;
         }
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            let ui = &mut cols[0];
-            if self.users.is_empty() {
-                ui.label(dim("No profiles yet. Create one on the right."));
+        let phone = theme::is_phone(ui);
+        let mut start_editing = false;
+        theme::two_up(ui, |ui, part| match part {
+            0 => start_editing = self.singer_cards(ui),
+            _ => {
+                // On a phone the form can be below the screen when Edit is tapped.
+                if phone && start_editing {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+                self.singer_form(ui);
             }
-            let users = self.users.clone();
-            for u in &users {
-                let current = self.current_user == Some(u.id);
-                theme::card(ui, current.then_some(theme::avatar_color(u.id)), |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::avatar(ui, u.id, &u.name, 46.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&u.name).size(19.0).strong());
-                                if current {
-                                    theme::chip(ui, "practising now", theme::GREEN);
-                                }
-                            });
-                            ui.label(dim(u
-                                .voice_type
-                                .clone()
-                                .unwrap_or_else(|| "voice type not set".into())));
-                            if let Some(n) = u.notes.as_deref().filter(|n| !n.is_empty()) {
-                                ui.label(RichText::new(n).italics().color(TEXT_DIM));
-                            }
-                            let cal = match (u.gate_db, &u.calibrated_at) {
-                                (Some(g), Some(at)) => {
-                                    format!("Mic calibrated: gate {g:.0} dB ({})", fmt_ts(at))
-                                }
-                                _ => "Mic not calibrated".to_owned(),
-                            };
-                            ui.label(RichText::new(cal).small().color(TEXT_DIM));
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        if !current
-                            && theme::primary_button(ui, &format!("Practise as {}", u.name))
-                                .clicked()
-                        {
-                            self.select_user(Some(u.id));
-                            self.set_screen(Screen::Home);
-                        }
-                        if theme::quiet_button(ui, "Edit").clicked() {
-                            self.form = ProfileForm {
-                                editing: Some(u.id),
-                                name: u.name.clone(),
-                                voice_type: u.voice_type.clone(),
-                                notes: u.notes.clone().unwrap_or_default(),
-                                error: None,
-                            };
-                        }
-                        if self.confirm_delete == Some(u.id) {
-                            ui.colored_label(theme::CORAL, "Delete profile and all history?");
-                            if ui.button("Yes, delete").clicked() {
-                                self.delete_user(u.id);
-                            }
-                            if ui.button("Cancel").clicked() {
-                                self.confirm_delete = None;
-                            }
-                        } else if theme::quiet_button(ui, "Delete").clicked() {
-                            self.confirm_delete = Some(u.id);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
+        });
+    }
 
-            let ui = &mut cols[1];
-            let editing = self.form.editing;
-            theme::card(ui, Some(theme::ACCENT), |ui| {
+    /// One card per singer. Returns `true` when Edit was pressed.
+    fn singer_cards(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut start_editing = false;
+        if self.users.is_empty() {
+            ui.label(dim("No profiles yet. Create the first one here."));
+        }
+        let users = self.users.clone();
+        for u in &users {
+            let current = self.current_user == Some(u.id);
+            theme::card(ui, current.then_some(theme::avatar_color(u.id)), |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(display(
-                    if editing.is_some() {
-                        "Edit singer"
-                    } else {
-                        "New singer"
-                    },
-                    22.0,
-                ));
-                ui.add_space(4.0);
-                let entered = self.profile_fields(ui);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(
-                        ui,
-                        if editing.is_some() {
-                            "Save changes"
-                        } else {
-                            "Create profile"
-                        },
-                    )
-                    .clicked()
-                        || entered
-                    {
-                        self.submit_form();
-                        // A new singer is picked: go straight to practising.
-                        if editing.is_none() && self.form.error.is_none() {
-                            self.set_screen(Screen::Home);
+                    theme::avatar(ui, u.id, &u.name, 46.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&u.name).size(19.0).strong());
+                            if current {
+                                theme::chip(ui, "practising now", theme::GREEN);
+                            }
+                        });
+                        ui.label(dim(u
+                            .voice_type
+                            .clone()
+                            .unwrap_or_else(|| "voice type not set".into())));
+                        if let Some(n) = u.notes.as_deref().filter(|n| !n.is_empty()) {
+                            ui.label(RichText::new(n).italics().color(TEXT_DIM));
                         }
+                        let cal = match (u.gate_db, &u.calibrated_at) {
+                            (Some(g), Some(at)) => {
+                                format!("Mic calibrated: gate {g:.0} dB ({})", fmt_ts(at))
+                            }
+                            _ => "Mic not calibrated".to_owned(),
+                        };
+                        ui.label(RichText::new(cal).small().color(TEXT_DIM));
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if !current
+                        && theme::primary_button(ui, &format!("Practise as {}", u.name)).clicked()
+                    {
+                        self.select_user(Some(u.id));
+                        self.set_screen(Screen::Home);
                     }
-                    if editing.is_some() && theme::quiet_button(ui, "Cancel").clicked() {
-                        self.form = ProfileForm::default();
+                    if theme::quiet_button(ui, "Edit").clicked() {
+                        start_editing = true;
+                        self.form = ProfileForm {
+                            editing: Some(u.id),
+                            name: u.name.clone(),
+                            voice_type: u.voice_type.clone(),
+                            notes: u.notes.clone().unwrap_or_default(),
+                            error: None,
+                        };
+                    }
+                    if self.confirm_delete == Some(u.id) {
+                        ui.colored_label(theme::CORAL, "Delete profile and all history?");
+                        if ui.button("Yes, delete").clicked() {
+                            self.delete_user(u.id);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_delete = None;
+                        }
+                    } else if theme::quiet_button(ui, "Delete").clicked() {
+                        self.confirm_delete = Some(u.id);
                     }
                 });
-                if let Some(e) = &self.form.error {
-                    ui.colored_label(theme::CORAL, e);
+            });
+            ui.add_space(4.0);
+        }
+        start_editing
+    }
+
+    /// The form that creates a singer or edits one.
+    fn singer_form(&mut self, ui: &mut egui::Ui) {
+        let editing = self.form.editing;
+        theme::card(ui, Some(theme::ACCENT), |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(display(
+                if editing.is_some() {
+                    "Edit singer"
+                } else {
+                    "New singer"
+                },
+                22.0,
+            ));
+            ui.add_space(4.0);
+            let entered = self.profile_fields(ui);
+            ui.horizontal(|ui| {
+                if theme::primary_button(
+                    ui,
+                    if editing.is_some() {
+                        "Save changes"
+                    } else {
+                        "Create profile"
+                    },
+                )
+                .clicked()
+                    || entered
+                {
+                    self.submit_form();
+                    // A new singer is picked: go straight to practising.
+                    if editing.is_none() && self.form.error.is_none() {
+                        self.set_screen(Screen::Home);
+                    }
+                }
+                if editing.is_some() && theme::quiet_button(ui, "Cancel").clicked() {
+                    self.form = ProfileForm::default();
                 }
             });
+            if let Some(e) = &self.form.error {
+                ui.colored_label(theme::CORAL, e);
+            }
         });
     }
 
@@ -880,28 +963,48 @@ impl VocalForgeApp {
             user.name
         )));
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            for (value, label, color) in [
-                (
-                    stats.sessions.to_string(),
-                    "practice sessions",
-                    theme::ACCENT,
-                ),
-                (stats.results.to_string(), "exercises logged", theme::TEAL),
-                (
-                    format!("{}", data.streaks.current),
-                    "day streak",
-                    theme::CORAL,
-                ),
-                (format!("{}", data.streaks.best), "best streak", theme::GOLD),
-            ] {
-                theme::card(ui, None, |ui| {
-                    ui.set_min_width(150.0);
-                    ui.label(RichText::new(value).size(30.0).strong().color(color));
-                    ui.label(dim(label));
-                });
-            }
-        });
+        let totals = [
+            (
+                stats.sessions.to_string(),
+                "practice sessions",
+                theme::ACCENT,
+            ),
+            (stats.results.to_string(), "exercises logged", theme::TEAL),
+            (
+                format!("{}", data.streaks.current),
+                "day streak",
+                theme::CORAL,
+            ),
+            (format!("{}", data.streaks.best), "best streak", theme::GOLD),
+        ];
+        // Two by two in a narrow window, otherwise in one row.
+        let phone = theme::is_phone(ui);
+        let narrow = ui.available_width() < 800.0;
+        let (per_row, card_w) = if narrow {
+            // Less the gap, and each card's inner margin and outline.
+            let gap = ui.spacing().item_spacing.x;
+            (2, (ui.available_width() - gap) / 2.0 - 34.0)
+        } else {
+            (4, 150.0)
+        };
+        for row in totals.chunks(per_row) {
+            ui.horizontal(|ui| {
+                for (value, label, color) in row {
+                    theme::card(ui, None, |ui| {
+                        ui.set_min_width(card_w);
+                        let row = if narrow {
+                            egui::Layout::top_down(egui::Align::Min)
+                        } else {
+                            *ui.layout()
+                        };
+                        ui.with_layout(row, |ui| {
+                            ui.label(RichText::new(value).size(30.0).strong().color(*color));
+                            ui.label(dim(*label));
+                        });
+                    });
+                }
+            });
+        }
         ui.add_space(10.0);
         self.range_history_card(ui);
         ui.label(section("By exercise"));
@@ -909,11 +1012,21 @@ impl VocalForgeApp {
             let kstats = stats.by_kind.iter().find(|s| s.kind == k.id());
             theme::card(ui, None, |ui| {
                 ui.set_width(ui.available_width());
+                let hist = data.spark.get(k.id()).cloned().unwrap_or_default();
+                let color = theme::kind_color(k);
+                // On a phone the text wraps beside the score and the trend goes
+                // below them; otherwise all of it is one row.
+                let gaps = 2.0 * ui.spacing().item_spacing.x;
+                let text_w = (ui.available_width() - 44.0 - 56.0 - gaps).max(60.0);
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                    theme::paint_icon(ui.painter(), rect, k, theme::kind_color(k), 0.0);
+                    theme::paint_icon(ui.painter(), rect, k, color, 0.0);
                     ui.vertical(|ui| {
-                        ui.set_min_width(190.0);
+                        if phone {
+                            ui.set_width(text_w);
+                        } else {
+                            ui.set_min_width(190.0);
+                        }
                         ui.label(RichText::new(k.title()).size(16.0).strong());
                         match kstats {
                             Some(s) => ui.label(dim(format!(
@@ -925,18 +1038,18 @@ impl VocalForgeApp {
                             None => ui.label(dim("not tried yet")),
                         };
                     });
-                    let hist = data.spark.get(k.id()).cloned().unwrap_or_default();
-                    ui.add_space(10.0);
-                    theme::sparkline(
-                        ui,
-                        &hist,
-                        Vec2::new((ui.available_width() - 90.0).max(60.0), 38.0),
-                        theme::kind_color(k),
-                    );
+                    if !phone {
+                        ui.add_space(10.0);
+                        let w = (ui.available_width() - 90.0).max(60.0);
+                        theme::sparkline(ui, &hist, Vec2::new(w, 38.0), color);
+                    }
                     if let Some(b) = data.best.get(k.id()) {
                         theme::score_ring(ui, &format!("hist-{}", k.id()), *b as f32, 56.0);
                     }
                 });
+                if phone && !hist.is_empty() {
+                    theme::sparkline(ui, &hist, Vec2::new(ui.available_width(), 30.0), color);
+                }
             });
         }
         ui.add_space(8.0);
@@ -951,35 +1064,11 @@ impl VocalForgeApp {
         } else {
             theme::card(ui, None, |ui| {
                 ui.set_width(ui.available_width());
-                egui::Grid::new("recent")
-                    .num_columns(5)
-                    .spacing([22.0, 8.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for h in ["When (UTC)", "Exercise", "Score", "Done", "Details"] {
-                            ui.label(section(h));
-                        }
-                        ui.end_row();
-                        for r in &results {
-                            ui.label(fmt_ts(&r.created_at));
-                            ui.label(result_title(r));
-                            match r.metrics.get("overall_score").and_then(|v| v.as_f64()) {
-                                Some(s) => ui.label(
-                                    RichText::new(format!("{s:.0}"))
-                                        .strong()
-                                        .color(theme::score_color(s as f32)),
-                                ),
-                                None => ui.label(dim("—")),
-                            };
-                            ui.label(if r.completed {
-                                RichText::new("yes").color(theme::GREEN)
-                            } else {
-                                dim("partly")
-                            });
-                            ui.label(dim(result_detail(r)));
-                            ui.end_row();
-                        }
-                    });
+                if narrow {
+                    recent_list(ui, &results);
+                } else {
+                    recent_table(ui, &results);
+                }
             });
         }
         ui.add_space(20.0);
@@ -990,11 +1079,15 @@ impl VocalForgeApp {
     pub(crate) fn settings(&mut self, ui: &mut egui::Ui) {
         ui.label(display("Settings", 32.0));
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            self.mic_card(&mut cols[0]);
-            self.calibration_card(&mut cols[0]);
-            self.speaker_card(&mut cols[1]);
-            self.about_card(&mut cols[1]);
+        theme::two_up(ui, |ui, part| match part {
+            0 => {
+                self.mic_card(ui);
+                self.calibration_card(ui);
+            }
+            _ => {
+                self.speaker_card(ui);
+                self.about_card(ui);
+            }
         });
         ui.add_space(20.0);
     }
@@ -1006,9 +1099,12 @@ impl VocalForgeApp {
             let current = self.input_device.clone();
             let mut pick: Option<Option<String>> = None;
             ui.horizontal(|ui| {
+                // Leave room for the Refresh button.
+                let w = (ui.available_width() - 104.0).clamp(120.0, 260.0);
                 egui::ComboBox::from_id_salt("input-device")
                     .selected_text(current.clone().unwrap_or_else(|| "System default".into()))
-                    .width(260.0)
+                    .truncate()
+                    .width(w)
                     .show_ui(ui, |ui| {
                         if ui
                             .selectable_label(current.is_none(), "System default")
@@ -1137,7 +1233,7 @@ impl VocalForgeApp {
             let now = self.now();
             match phase {
                 Phase::Idle | Phase::Done => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let go = ui.add_enabled(
                             self.can_start(),
                             egui::Button::new(
@@ -1218,7 +1314,8 @@ impl VocalForgeApp {
             let mut pick: Option<Option<String>> = None;
             egui::ComboBox::from_id_salt("output-device")
                 .selected_text(current.clone().unwrap_or_else(|| "System default".into()))
-                .width(260.0)
+                .truncate()
+                .width(ui.available_width().min(260.0))
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_label(current.is_none(), "System default")
@@ -1242,6 +1339,9 @@ impl VocalForgeApp {
                 self.tone = None;
                 self.tone_pending = None;
             }
+            // Leave room for the slider's number and label.
+            let slider_w = (ui.available_width() - 180.0).clamp(80.0, 160.0);
+            ui.spacing_mut().slider_width = slider_w;
             if ui
                 .add(egui::Slider::new(&mut self.tone_volume, 0.0..=0.6).text("tone volume"))
                 .drag_stopped()

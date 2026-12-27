@@ -344,6 +344,17 @@ fn new_calib() -> CalibState {
     }
 }
 
+/// `text`, cut to at most `max` characters with an ellipsis for the rest.
+fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        None => text.to_owned(),
+        Some(_) => {
+            let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+            format!("{}…", kept.trim_end())
+        }
+    }
+}
+
 /// "Good morning" / "Good afternoon" / "Good evening" for a local hour (0–23).
 pub(crate) fn greeting(hour: u32) -> &'static str {
     match hour {
@@ -1483,6 +1494,8 @@ pub struct Cli {
     pub tour_dir: Option<std::path::PathBuf>,
     /// `--demo`: start with the synthetic demo voice instead of a microphone.
     pub demo: bool,
+    /// `--phone`: open a phone-sized window.
+    pub phone: bool,
     /// `--help`
     pub help: bool,
 }
@@ -1499,6 +1512,7 @@ impl Cli {
                     cli.demo = true;
                 }
                 "--demo" => cli.demo = true,
+                "--phone" => cli.phone = true,
                 "-h" | "--help" => cli.help = true,
                 other => return Err(format!("unknown option {other:?} (try --help)")),
             }
@@ -1509,8 +1523,9 @@ impl Cli {
 
 /// Usage text.
 pub const USAGE: &str = "Vocal Forge: a desktop voice trainer\n\n\
-USAGE: vocal-forge [--demo] [--tour DIR]\n\n\
+USAGE: vocal-forge [--demo] [--phone] [--tour DIR]\n\n\
   --demo       start with the synthetic demo voice instead of the microphone\n\
+  --phone      open a window the size of a phone held upright
   --tour DIR   run a scripted tour with the demo voice (temporary data) and save\n\
                screenshots into DIR, then exit\n\
   -h, --help   show this text\n\n\
@@ -1532,12 +1547,14 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Vocal Forge")
-            .with_inner_size(if cli.tour_dir.is_some() {
+            .with_inner_size(if cli.phone {
+                [390.0, 844.0]
+            } else if cli.tour_dir.is_some() {
                 [1180.0, 1120.0]
             } else {
                 [1180.0, 800.0]
             })
-            .with_min_inner_size([820.0, 600.0]),
+            .with_min_inner_size([360.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -1568,6 +1585,13 @@ pub fn run() -> eframe::Result {
 
 impl eframe::App for VocalForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.window(ui);
+    }
+}
+
+impl VocalForgeApp {
+    /// One frame of the whole window: top bar, status bar and current screen.
+    fn window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let now_t = ctx.input(|i| i.time);
         let dt = (now_t - self.last_frame_time).clamp(0.0, 0.1) as f32;
@@ -1575,6 +1599,7 @@ impl eframe::App for VocalForgeApp {
         self.pump_audio();
         crate::tour::step(self, &ctx);
 
+        let phone = theme::is_phone(ui);
         let chrome = egui::Frame::new()
             .fill(theme::PANEL)
             .inner_margin(Margin::symmetric(18, 8))
@@ -1590,7 +1615,7 @@ impl eframe::App for VocalForgeApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(26, 18)),
+                    .inner_margin(Margin::symmetric(if phone { 16 } else { 26 }, 18)),
             )
             .show(ui, |ui| {
                 area = ui.max_rect();
@@ -1623,10 +1648,9 @@ impl eframe::App for VocalForgeApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
-}
 
-impl VocalForgeApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let phone = theme::is_phone(ui);
         ui.horizontal(|ui| {
             // Logo: three little voice bars + wordmark.
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
@@ -1645,8 +1669,14 @@ impl VocalForgeApp {
             if resp.clicked() && self.current_user.is_some() {
                 self.set_screen(Screen::Home);
             }
-            ui.label(RichText::new("Vocal Forge").size(21.0).strong());
-            ui.add_space(14.0);
+            // A phone has room for the logo or the menu names, not both.
+            if phone {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding.x = 8.0;
+            } else {
+                ui.label(RichText::new("Vocal Forge").size(21.0).strong());
+                ui.add_space(14.0);
+            }
             let active_user = self.current_user.is_some();
             for (label, screen) in [
                 ("Home", Screen::Home),
@@ -1676,20 +1706,26 @@ impl VocalForgeApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.user_menu(ui);
+                self.user_menu(ui, phone);
             });
         });
     }
 
-    fn user_menu(&mut self, ui: &mut egui::Ui) {
+    fn user_menu(&mut self, ui: &mut egui::Ui, phone: bool) {
         let (id, name) = match self.user() {
             Some(u) => (u.id, u.name.clone()),
             None => (0, "No singer".to_owned()),
         };
+        // The menu itself lists every name in full, with its avatar.
+        let shown = if phone {
+            shorten(&name, 9)
+        } else {
+            name.clone()
+        };
         let users = self.users.clone();
         let mut action: Option<Option<i64>> = None;
         let mut manage = false;
-        ui.menu_button(RichText::new(format!("  {name}  ")).size(15.5), |ui| {
+        ui.menu_button(RichText::new(format!("  {shown}  ")).size(15.5), |ui| {
             ui.set_min_width(190.0);
             for u in &users {
                 ui.horizontal(|ui| {
@@ -1713,7 +1749,7 @@ impl VocalForgeApp {
                 ui.close();
             }
         });
-        if self.current_user.is_some() {
+        if self.current_user.is_some() && !phone {
             theme::avatar(ui, id, &name, 28.0);
         }
         match action {
@@ -1730,7 +1766,11 @@ impl VocalForgeApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        // On a phone long messages wrap, and the data folder is left to Settings.
+        let phone = theme::is_phone(ui);
+        let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(phone);
+        let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, row, |ui| {
             let (color, text) = if self.input_pending.is_some() {
                 (theme::GOLD, "Opening the microphone…".to_owned())
             } else if let Some(i) = &self.input {
@@ -1764,6 +1804,9 @@ impl VocalForgeApp {
             }
             if let Some(s) = &self.status {
                 ui.label(RichText::new(s).small().color(theme::CORAL));
+            }
+            if phone {
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -1806,6 +1849,18 @@ mod tests {
     }
 
     #[test]
+    fn long_names_are_shortened() {
+        assert_eq!(shorten("Sam", 9), "Sam");
+        assert_eq!(shorten("Christine", 9), "Christine", "exactly at the limit");
+        assert_eq!(shorten("Christopher", 9), "Christop…");
+        assert_eq!(
+            shorten("Zoë-Élise Ångström", 5),
+            "Zoë-…",
+            "whole characters"
+        );
+    }
+
+    #[test]
     fn greeting_and_day_labels() {
         assert_eq!(greeting(7), "Good morning");
         assert_eq!(greeting(13), "Good afternoon");
@@ -1838,6 +1893,7 @@ mod tests {
         let p = |v: &[&str]| Cli::parse(v.iter().map(|s| s.to_string()));
         assert_eq!(p(&[]).unwrap(), Cli::default());
         assert!(p(&["--demo"]).unwrap().demo);
+        assert!(p(&["--phone"]).unwrap().phone);
         let t = p(&["--tour", "/tmp/x"]).unwrap();
         assert!(t.demo && t.tour_dir.as_deref() == Some(std::path::Path::new("/tmp/x")));
         assert!(p(&["--tour"]).is_err());
@@ -2146,5 +2202,95 @@ mod tests {
             app.trace.len()
         );
         assert!(app.trace.first().unwrap().t >= 40.0 - TRACE_SECS - 3.0);
+    }
+
+    /// Draw `screen` in a window `width` points wide and describe what does not
+    /// fit: text and boxes past the right edge, and texts on top of each other.
+    /// The window is tall enough to show the whole screen, because egui skips
+    /// what is scrolled out of view.
+    fn misfits(app: &mut VocalForgeApp, screen: Screen, width: f32) -> Vec<String> {
+        use egui::epaint::Shape;
+        fn walk(shape: &Shape, texts: &mut Vec<(egui::Rect, String)>, boxes: &mut Vec<f32>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, boxes)),
+                // Line by line, by its ink: the first line of a text that
+                // continues a row starts part of the way along.
+                Shape::Text(t) => texts.extend(t.galley.rows.iter().map(|row| {
+                    let ink = row.visuals.mesh_bounds;
+                    let at = t.pos.to_vec2() + row.pos.to_vec2();
+                    (ink.translate(at), row.text())
+                })),
+                Shape::Rect(_) => boxes.push(shape.visual_bounding_rect().right()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        app.set_screen(screen);
+        let (mut texts, mut boxes) = (Vec::new(), Vec::new());
+        // The first frame only measures; egui settles sizes on the next ones.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 6000.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.window(ui));
+            out.textures_delta.clear();
+            texts.clear();
+            boxes.clear();
+            for s in &out.shapes {
+                walk(&s.shape, &mut texts, &mut boxes);
+            }
+        }
+        // One point of slack for outlines and rounding.
+        let edge = width + 1.0;
+        let mut found: Vec<String> = boxes
+            .iter()
+            .filter(|right| **right > edge)
+            .map(|right| format!("a box reaches {right:.0}"))
+            .collect();
+        for (i, (rect, text)) in texts.iter().enumerate() {
+            if rect.right() > edge {
+                found.push(format!("{text:?} reaches {:.0}", rect.right()));
+            }
+            for (other, over) in &texts[i + 1..] {
+                let shared = rect.intersect(*other);
+                if shared.width() > 2.0 && shared.height() > 4.0 {
+                    found.push(format!("{over:?} is drawn over {text:?}"));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn everyday_screens_fit_a_phone() {
+        let mut app = VocalForgeApp::with_db(Db::open_in_memory().ok(), "t".into(), None);
+        let dir = std::env::temp_dir().join("vocal-forge-phone-test");
+        crate::tour::prepare(&mut app, dir.clone());
+        app.tour = None;
+        let sam = app.users.iter().find(|u| u.name == "Sam").unwrap().id;
+        let mut problems = Vec::new();
+        for user in [None, Some(sam)] {
+            app.select_user(user);
+            for screen in [
+                Screen::Welcome,
+                Screen::Home,
+                Screen::Profiles,
+                Screen::History,
+                Screen::Settings,
+            ] {
+                for width in [360.0, 390.0, 820.0, 1180.0] {
+                    for p in misfits(&mut app, screen, width) {
+                        problems.push(format!("{screen:?} at {width}, singer {user:?}: {p}"));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }
