@@ -130,8 +130,10 @@ respected. "Now" is this pass.
 2. Scales/arpeggio trainer with a moving guide; vibrato and register exercises.
 3. Probabilistic pitch tracker (pYIN/Viterbi) and vibrato analysis.
 4. Teacher mode: share a plan and view a student's exported progress.
-5. Optional multi-device sync (end-to-end encrypted); localisation; mobile
-   (a different front end over the same core crate).
+5. Optional multi-device sync (end-to-end encrypted); localisation.
+
+Mobile is no longer a "later" item: the phone layout is now the primary design,
+starting with Android. See [ADR 0001](adr/0001-mobile-first-ui.md).
 
 ## 5. Success measures
 - **Time to first sound**: under 10 s from launch to seeing your own pitch.
