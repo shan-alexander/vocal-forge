@@ -622,7 +622,7 @@ impl MatchTracker {
             return MatchStatus::Hit;
         }
         let Some(hz) = f.hz else {
-            self.run_start = None;
+            self.break_run();
             return MatchStatus::Searching;
         };
         let mut c = cents_between(self.target_hz, hz);
@@ -641,11 +641,16 @@ impl MatchTracker {
             }
             MatchStatus::Holding((held / self.hold_secs).clamp(0.0, 1.0))
         } else {
-            self.run_start = None;
-            self.err_sum = 0.0;
-            self.err_n = 0;
+            self.break_run();
             MatchStatus::Searching
         }
+    }
+
+    /// Forget the in-tune stretch so far: a hold and its accuracy never span a gap.
+    fn break_run(&mut self) {
+        self.run_start = None;
+        self.err_sum = 0.0;
+        self.err_n = 0;
     }
 
     /// Whether the note has been locked.
@@ -1163,6 +1168,23 @@ mod tests {
         let silent = frames_from(3.0, |_| Some((0.0, -100.0)));
         assert_eq!(calibrate_noise(&silent).unwrap().gate_db, -70.0);
         assert!(calibrate_noise(&quiet[..5]).is_none());
+    }
+
+    #[test]
+    fn match_accuracy_ignores_a_stretch_cut_short_by_silence() {
+        let mut m = MatchTracker::new(220.0, 35.0, 0.3, false);
+        // 30 cents sharp but too short to lock, a breath, then exactly on the note.
+        let sharp = 220.0 * 2f32.powf(30.0 / 1200.0);
+        for i in 0..20 {
+            m.push(&Frame::voiced(i as f32 * 0.01, sharp, -20.0));
+        }
+        m.push(&Frame::unvoiced(0.2, -70.0));
+        for i in 21..60 {
+            m.push(&Frame::voiced(i as f32 * 0.01, 220.0, -20.0));
+        }
+        let o = m.outcome();
+        assert!(o.hit);
+        assert!(o.mean_abs_cents < 1.0, "{}", o.mean_abs_cents);
     }
 
     #[test]
