@@ -45,14 +45,51 @@ fn note_picker(ui: &mut egui::Ui, salt: &str, midi: &mut i32, enabled: bool) {
     });
 }
 
-/// A labelled score bar that fills smoothly.
+/// Groups of controls: all in one row when at least `one_row_from` points are free,
+/// otherwise a row for each group. egui's own wrapping cannot do this, because it
+/// does not know how wide a slider or a drop-down will be before it is drawn.
+///
+/// `add` is called once for each group, with 0, 1 and so on.
+pub(crate) fn control_rows(
+    ui: &mut egui::Ui,
+    one_row_from: f32,
+    groups: usize,
+    mut add: impl FnMut(&mut egui::Ui, usize),
+) {
+    if ui.available_width() < one_row_from {
+        for group in 0..groups {
+            ui.horizontal(|ui| {
+                // The widest group just fits the narrowest phone.
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().slider_width = 90.0;
+                add(ui, group);
+            });
+        }
+    } else {
+        ui.horizontal(|ui| (0..groups).for_each(|group| add(ui, group)));
+    }
+}
+
+/// A labelled score bar that fills smoothly. On a phone the bar goes below its
+/// label.
 fn score_bar(ui: &mut egui::Ui, id: &str, label: &str, score: f32, detail: &str) {
+    let phone = theme::is_phone(ui);
+    if phone {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(label).color(TEXT_DIM));
+            ui.label(RichText::new(detail).small().color(TEXT_DIM));
+        });
+    }
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [128.0, 20.0],
-            egui::Label::new(RichText::new(label).color(TEXT_DIM)),
-        );
-        let w = (ui.available_width() - 200.0).clamp(80.0, 300.0);
+        let w = if phone {
+            ui.available_width() - 44.0
+        } else {
+            ui.add_sized(
+                [128.0, 20.0],
+                egui::Label::new(RichText::new(label).color(TEXT_DIM)),
+            );
+            (ui.available_width() - 200.0).clamp(80.0, 300.0)
+        };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 12.0), Sense::hover());
         let shown =
             ui.ctx()
@@ -69,7 +106,7 @@ fn score_bar(ui: &mut egui::Ui, id: &str, label: &str, score: f32, detail: &str)
         ui.painter()
             .rect_filled(fill, CornerRadius::same(6), theme::score_color(shown));
         ui.label(RichText::new(format!("{score:.0}")).strong());
-        if !detail.is_empty() {
+        if !phone && !detail.is_empty() {
             ui.label(RichText::new(detail).small().color(TEXT_DIM));
         }
     });
@@ -132,19 +169,7 @@ fn saved_line(ui: &mut egui::Ui, att: &Attempt) {
 
 impl VocalForgeApp {
     pub(crate) fn exercise(&mut self, ui: &mut egui::Ui, kind: ExerciseKind) {
-        ui.horizontal(|ui| {
-            if theme::quiet_button(ui, "‹  Home").clicked() {
-                self.set_screen(if self.current_user.is_some() {
-                    Screen::Home
-                } else {
-                    Screen::Welcome
-                });
-            }
-            ui.label(display(kind.title(), 28.0));
-            if self.is_demo() {
-                theme::chip(ui, "demo voice", theme::GOLD);
-            }
-        });
+        self.exercise_head(ui, kind.title(), None);
         ui.label(dim(kind.summary()));
         if self.is_demo() {
             demo_note(ui);
@@ -167,6 +192,33 @@ impl VocalForgeApp {
             ExerciseKind::PitchMatch => self.match_ui(ui),
         }
         ui.add_space(24.0);
+    }
+
+    /// The way back, the title and what else to say beside it. On a phone the
+    /// title has its own line, because the longest ones fill it.
+    pub(crate) fn exercise_head(&mut self, ui: &mut egui::Ui, title: &str, note: Option<String>) {
+        let phone = theme::is_phone(ui);
+        ui.horizontal(|ui| {
+            if theme::quiet_button(ui, "‹  Home").clicked() {
+                self.set_screen(if self.current_user.is_some() {
+                    Screen::Home
+                } else {
+                    Screen::Welcome
+                });
+            }
+            if !phone {
+                ui.label(display(title, 28.0));
+            }
+            if self.is_demo() {
+                theme::chip(ui, "demo voice", theme::GOLD);
+            }
+            if let Some(note) = note {
+                ui.add(egui::Label::new(dim(note)).truncate());
+            }
+        });
+        if phone {
+            ui.label(display(title, 24.0));
+        }
     }
 
     /// The big start / stop button for an attempt.
@@ -211,8 +263,11 @@ impl VocalForgeApp {
         Run::None
     }
 
-    /// Reference-tone button and volume.
-    fn tone_controls(&mut self, ui: &mut egui::Ui, hz: f32) {
+    /// Reference-tone button, set apart from anything before it in its row.
+    fn tone_button(&mut self, ui: &mut egui::Ui, hz: f32) {
+        if ui.min_rect().width() > 0.0 {
+            ui.separator();
+        }
         let playing = self.tone_playing();
         if theme::quiet_button(
             ui,
@@ -228,6 +283,9 @@ impl VocalForgeApp {
         } else if playing {
             self.set_tone(true, hz);
         }
+    }
+
+    fn tone_volume(&mut self, ui: &mut egui::Ui) {
         if ui
             .add(egui::Slider::new(&mut self.tone_volume, 0.0..=0.6).text("volume"))
             .changed()
@@ -246,7 +304,19 @@ impl VocalForgeApp {
     /// Big note name, cents, and loudness for the current frame.
     fn live_readout(&self, ui: &mut egui::Ui, target_midi: Option<f32>) {
         let f = self.latest;
-        ui.horizontal(|ui| match f.and_then(|f| f.hz) {
+        let hz = f.and_then(|f| f.hz);
+        // Beside the note, or on a phone below it.
+        let distance = |ui: &mut egui::Ui, target: f32, hz: f32| {
+            let off = cents_between(midi_to_hz(target), hz);
+            let name = midi_name(target.round() as i32);
+            ui.label(
+                RichText::new(format!("{off:+.0}¢ from {name}"))
+                    .size(17.0)
+                    .color(theme::cents_color(off)),
+            );
+        };
+        let phone = theme::is_phone(ui);
+        ui.horizontal(|ui| match hz {
             Some(hz) => {
                 let n = NoteReading::from_hz(hz);
                 let (name, cents) = n.map_or(("—".to_owned(), 0.0), |n| (n.name, n.cents));
@@ -261,14 +331,9 @@ impl VocalForgeApp {
                         .monospace()
                         .color(TEXT_DIM),
                 );
-                if let Some(t) = target_midi {
-                    let off = cents_between(midi_to_hz(t), hz);
+                if let Some(t) = target_midi.filter(|_| !phone) {
                     ui.separator();
-                    ui.label(
-                        RichText::new(format!("{off:+.0}¢ from {}", midi_name(t.round() as i32)))
-                            .size(17.0)
-                            .color(theme::cents_color(off)),
-                    );
+                    distance(ui, t, hz);
                 }
             }
             None => {
@@ -276,6 +341,13 @@ impl VocalForgeApp {
                 ui.label(dim("sing or hum to see your pitch"));
             }
         });
+        if let Some(t) = target_midi.filter(|_| phone) {
+            match hz {
+                Some(hz) => distance(ui, t, hz),
+                // Keep the line, so that what is below stays put between notes.
+                None => drop(ui.label(RichText::new(" ").size(17.0))),
+            }
+        }
         scope::level_meter(ui, f.map_or(-100.0, |f| f.db), Some(self.gate_db()), 220.0);
     }
 
@@ -306,21 +378,26 @@ impl VocalForgeApp {
         let phase = self.crescendo.att.phase;
         let idle = !self.crescendo.att.active();
         let hz = midi_to_hz(self.crescendo.target_midi as f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Target note");
-            note_picker(ui, "cresc-note", &mut self.crescendo.target_midi, idle);
-            ui.label(dim(format!("{hz:.1} Hz")));
-            ui.separator();
-            self.tone_controls(ui, hz);
+        control_rows(ui, 840.0, 3, |ui, group| match group {
+            0 => {
+                ui.label("Target note");
+                note_picker(ui, "cresc-note", &mut self.crescendo.target_midi, idle);
+                ui.label(dim(format!("{hz:.1} Hz")));
+            }
+            1 => self.tone_button(ui, hz),
+            _ => self.tone_volume(ui),
         });
         self.tone_note(ui);
-        ui.horizontal(|ui| {
-            ui.add_enabled(
-                idle,
-                egui::Slider::new(&mut self.crescendo.secs, 4.0..=15.0)
-                    .text("seconds")
-                    .integer(),
-            );
+        control_rows(ui, 480.0, 2, |ui, group| {
+            if group == 0 {
+                ui.add_enabled(
+                    idle,
+                    egui::Slider::new(&mut self.crescendo.secs, 4.0..=15.0)
+                        .text("seconds")
+                        .integer(),
+                );
+                return;
+            }
             match self.run_button(ui, phase, "Start crescendo") {
                 Run::Start => self.start_crescendo(),
                 Run::Stop => self.stop_crescendo(),
@@ -415,21 +492,26 @@ impl VocalForgeApp {
         let phase = self.hum.att.phase;
         let idle = !self.hum.att.active();
         let hz = midi_to_hz(self.hum.target_midi as f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Target note");
-            note_picker(ui, "hum-note", &mut self.hum.target_midi, idle);
-            ui.label(dim(format!("{hz:.1} Hz")));
-            ui.separator();
-            self.tone_controls(ui, hz);
+        control_rows(ui, 840.0, 3, |ui, group| match group {
+            0 => {
+                ui.label("Target note");
+                note_picker(ui, "hum-note", &mut self.hum.target_midi, idle);
+                ui.label(dim(format!("{hz:.1} Hz")));
+            }
+            1 => self.tone_button(ui, hz),
+            _ => self.tone_volume(ui),
         });
         self.tone_note(ui);
-        ui.horizontal(|ui| {
-            ui.add_enabled(
-                idle,
-                egui::Slider::new(&mut self.hum.secs, 5.0..=20.0)
-                    .text("seconds")
-                    .integer(),
-            );
+        control_rows(ui, 480.0, 2, |ui, group| {
+            if group == 0 {
+                ui.add_enabled(
+                    idle,
+                    egui::Slider::new(&mut self.hum.secs, 5.0..=20.0)
+                        .text("seconds")
+                        .integer(),
+                );
+                return;
+            }
             match self.run_button(ui, phase, "Start humming") {
                 Run::Start => self.start_hum(),
                 Run::Stop => self.finish_hum(),
@@ -593,37 +675,43 @@ impl VocalForgeApp {
         let phase = self.trill.att.phase;
         let idle = !self.trill.att.active();
         let hz = midi_to_hz(self.trill.start_midi as f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Glide");
-            ui.add_enabled_ui(idle, |ui| {
-                egui::ComboBox::from_id_salt("contour")
-                    .selected_text(CONTOURS[self.trill.contour].name)
-                    .width(200.0)
-                    .show_ui(ui, |ui| {
-                        for (i, c) in CONTOURS.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.trill.contour,
-                                i,
-                                format!("{} ({:.0} s)", c.name, c.secs),
-                            );
-                        }
-                    });
-            });
-            ui.label("Start note");
-            note_picker(ui, "trill-note", &mut self.trill.start_midi, idle);
-            ui.separator();
-            self.tone_controls(ui, hz);
+        control_rows(ui, 1040.0, 4, |ui, group| match group {
+            0 => {
+                ui.label("Glide");
+                ui.add_enabled_ui(idle, |ui| {
+                    egui::ComboBox::from_id_salt("contour")
+                        .selected_text(CONTOURS[self.trill.contour].name)
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for (i, c) in CONTOURS.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.trill.contour,
+                                    i,
+                                    format!("{} ({:.0} s)", c.name, c.secs),
+                                );
+                            }
+                        });
+                });
+            }
+            1 => {
+                ui.label("Start note");
+                note_picker(ui, "trill-note", &mut self.trill.start_midi, idle);
+            }
+            2 => self.tone_button(ui, hz),
+            _ => self.tone_volume(ui),
         });
         self.tone_note(ui);
-        ui.horizontal(|ui| {
+        control_rows(ui, 640.0, 2, |ui, group| {
+            if group == 1 {
+                let hint = "Pick a start note in your comfortable range; octaves are forgiven.";
+                ui.add(egui::Label::new(dim(hint)).wrap());
+                return;
+            }
             match self.run_button(ui, phase, "Start glide") {
                 Run::Start => self.start_trill(),
                 Run::Stop => self.finish_trill(),
                 Run::None => {}
             }
-            ui.label(dim(
-                "Pick a start note in your comfortable range; octaves are forgiven.",
-            ));
         });
         let contour = CONTOURS[self.trill.contour];
         let secs = contour.secs;
@@ -722,23 +810,26 @@ impl VocalForgeApp {
     fn breath_ui(&mut self, ui: &mut egui::Ui) {
         let phase = self.breath.att.phase;
         let idle = !self.breath.att.active();
-        ui.horizontal_wrapped(|ui| {
-            let mut exhale = self.breath.plan.exhale_secs;
-            let mut cycles = self.breath.plan.cycles;
-            ui.add_enabled(
-                idle,
-                egui::Slider::new(&mut exhale, 5.0..=20.0)
-                    .text("exhale seconds")
-                    .integer(),
-            );
-            ui.add_enabled(idle, egui::Slider::new(&mut cycles, 1..=8).text("breaths"));
-            self.breath.plan.exhale_secs = exhale;
-            self.breath.plan.cycles = cycles;
-            match self.run_button(ui, phase, "Start breathing") {
+        control_rows(ui, 700.0, 3, |ui, group| match group {
+            0 => {
+                ui.add_enabled(
+                    idle,
+                    egui::Slider::new(&mut self.breath.plan.exhale_secs, 5.0..=20.0)
+                        .text("exhale seconds")
+                        .integer(),
+                );
+            }
+            1 => {
+                ui.add_enabled(
+                    idle,
+                    egui::Slider::new(&mut self.breath.plan.cycles, 1..=8).text("breaths"),
+                );
+            }
+            _ => match self.run_button(ui, phase, "Start breathing") {
                 Run::Start => self.start_breathing(),
                 Run::Stop => self.finish_breathing(false),
                 Run::None => {}
-            }
+            },
         });
         let now = self.now();
         let rel = self.breath.att.elapsed(now);
@@ -748,65 +839,142 @@ impl VocalForgeApp {
         let gate = self.gate_db();
         let hissing = self.latest.is_some_and(|f| f.db >= gate);
 
-        ui.columns(2, |cols| {
-            // Left: the pacer orb.
-            let ui = &mut cols[0];
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 330.0), Sense::hover());
-            let p = ui.painter_at(rect);
-            p.rect_filled(rect, CornerRadius::same(14), Color32::from_rgb(0x09, 0x0B, 0x1A));
-            p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, theme::STROKE), StrokeKind::Inside);
-            let c = rect.center();
-            let max_r = rect.height().min(rect.width()) * 0.40;
-            let ease = |x: f32| 0.5 - 0.5 * (std::f32::consts::PI * x.clamp(0.0, 1.0)).cos();
-            let (scale, label, sub) = match state {
-                Some(s) => match s.phase {
-                    BreathPhase::Inhale => (0.3 + 0.7 * ease(s.progress), "Breathe in", "low and wide, ribs and belly"),
-                    BreathPhase::Hold => (1.0, "Hold", "relaxed, no tension"),
-                    BreathPhase::Exhale => (1.0 - 0.7 * s.progress, "Hiss out: sss", "slow and even, like air from a tyre"),
-                },
-                None => (0.3, "Ready", "press Start"),
-            };
-            p.circle_stroke(c, max_r, Stroke::new(1.5, theme::alpha(theme::TEXT_DIM, 70)));
-            let r = max_r * scale;
-            let live = if hissing && state.is_some_and(|s| s.phase == BreathPhase::Exhale) { theme::GREEN } else { theme::TEAL };
-            p.circle_filled(c, r * 1.25, theme::alpha(live, 18));
-            p.circle_filled(c, r * 1.1, theme::alpha(live, 36));
-            p.circle_filled(c, r, theme::alpha(live, 170));
-            p.circle_stroke(c, r, Stroke::new(3.0, live));
-            p.text(c, Align2::CENTER_CENTER, label, FontId::proportional(26.0), Color32::WHITE);
-            p.text(c + Vec2::new(0.0, 28.0), Align2::CENTER_CENTER, sub, FontId::proportional(13.0), theme::TEXT);
-            if let Some(s) = state {
-                p.text(Pos2::new(rect.center().x, rect.bottom() - 22.0), Align2::CENTER_CENTER, format!("{:.0} s", s.remaining.ceil()), FontId::proportional(22.0), theme::TEXT_DIM);
-                for i in 0..self.breath.plan.cycles {
-                    let x = rect.center().x + (i as f32 - (self.breath.plan.cycles as f32 - 1.0) / 2.0) * 18.0;
-                    let col = if i < s.cycle { theme::GREEN } else if i == s.cycle { theme::TEAL } else { theme::STROKE };
-                    p.circle_filled(Pos2::new(x, rect.top() + 20.0), 5.5, col);
-                }
-            }
-            countdown_overlay(ui, rect, &self.breath.att, now, "Sit tall and relax your shoulders");
-
-            // Right: loudness of the hiss.
-            let ui = &mut cols[1];
-            theme::card(ui, None, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(section("Your hiss"));
-                scope::level_meter(ui, self.latest.map_or(-100.0, |f| f.db), Some(gate), ui.available_width());
-                let msg = match (state.map(|s| s.phase), hissing) {
-                    (Some(BreathPhase::Exhale), true) => ("Good: keep it steady", theme::GREEN),
-                    (Some(BreathPhase::Exhale), false) => ("Hiss a little louder, closer to the mic", theme::GOLD),
-                    (Some(_), _) => ("Wait for the exhale", TEXT_DIM),
-                    _ => ("Make an 'sss' to test the level", TEXT_DIM),
+        let counting_in = phase == Phase::CountIn;
+        theme::two_up(ui, |ui, part| {
+            if part == 0 {
+                // The pacer orb.
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 330.0), Sense::hover());
+                let p = ui.painter_at(rect);
+                p.rect_filled(
+                    rect,
+                    CornerRadius::same(14),
+                    Color32::from_rgb(0x09, 0x0B, 0x1A),
+                );
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0, theme::STROKE),
+                    StrokeKind::Inside,
+                );
+                let c = rect.center();
+                let max_r = rect.height().min(rect.width()) * 0.40;
+                let ease = |x: f32| 0.5 - 0.5 * (std::f32::consts::PI * x.clamp(0.0, 1.0)).cos();
+                let (scale, label, sub) = match state {
+                    Some(s) => match s.phase {
+                        BreathPhase::Inhale => (
+                            0.3 + 0.7 * ease(s.progress),
+                            "Breathe in",
+                            "low and wide, ribs and belly",
+                        ),
+                        BreathPhase::Hold => (1.0, "Hold", "relaxed, no tension"),
+                        BreathPhase::Exhale => (
+                            1.0 - 0.7 * s.progress,
+                            "Hiss out: sss",
+                            "slow and even, like air from a tyre",
+                        ),
+                    },
+                    // The countdown is drawn over the orb.
+                    None if counting_in => (0.3, "", ""),
+                    None => (0.3, "Ready", "press Start"),
                 };
-                ui.label(RichText::new(msg.0).color(msg.1));
-                ui.add_space(6.0);
-                ui.label(section("This breath"));
-                let cyc = state.map(|s| s.cycle as usize);
-                let frames: &[Frame] = cyc.and_then(|c| self.breath.exhales.get(c)).map_or(&[], |v| v.as_slice());
-                scope::loudness_curve(ui, frames, Vec2::new(ui.available_width(), 120.0), theme::TEAL);
-                ui.label(dim("Aim for a long, flat line: the longer and steadier the hiss, the higher the score."));
-                let plan = self.breath.plan;
-                ui.label(dim(format!("Plan: in {:.0} s · hold {:.0} s · out {:.0} s × {}", plan.inhale_secs, plan.hold_secs, plan.exhale_secs, plan.cycles)));
-            });
+                p.circle_stroke(
+                    c,
+                    max_r,
+                    Stroke::new(1.5, theme::alpha(theme::TEXT_DIM, 70)),
+                );
+                let r = max_r * scale;
+                let live = if hissing && state.is_some_and(|s| s.phase == BreathPhase::Exhale) {
+                    theme::GREEN
+                } else {
+                    theme::TEAL
+                };
+                p.circle_filled(c, r * 1.25, theme::alpha(live, 18));
+                p.circle_filled(c, r * 1.1, theme::alpha(live, 36));
+                p.circle_filled(c, r, theme::alpha(live, 170));
+                p.circle_stroke(c, r, Stroke::new(3.0, live));
+                p.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(26.0),
+                    Color32::WHITE,
+                );
+                p.text(
+                    c + Vec2::new(0.0, 28.0),
+                    Align2::CENTER_CENTER,
+                    sub,
+                    FontId::proportional(13.0),
+                    theme::TEXT,
+                );
+                if let Some(s) = state {
+                    p.text(
+                        Pos2::new(rect.center().x, rect.bottom() - 22.0),
+                        Align2::CENTER_CENTER,
+                        format!("{:.0} s", s.remaining.ceil()),
+                        FontId::proportional(22.0),
+                        theme::TEXT_DIM,
+                    );
+                    for i in 0..self.breath.plan.cycles {
+                        let x = rect.center().x
+                            + (i as f32 - (self.breath.plan.cycles as f32 - 1.0) / 2.0) * 18.0;
+                        let col = if i < s.cycle {
+                            theme::GREEN
+                        } else if i == s.cycle {
+                            theme::TEAL
+                        } else {
+                            theme::STROKE
+                        };
+                        p.circle_filled(Pos2::new(x, rect.top() + 20.0), 5.5, col);
+                    }
+                }
+                countdown_overlay(
+                    ui,
+                    rect,
+                    &self.breath.att,
+                    now,
+                    "Sit tall and relax your shoulders",
+                );
+            } else {
+                // Loudness of the hiss.
+                theme::card(ui, None, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(section("Your hiss"));
+                    scope::level_meter(
+                        ui,
+                        self.latest.map_or(-100.0, |f| f.db),
+                        Some(gate),
+                        ui.available_width(),
+                    );
+                    let msg = match (state.map(|s| s.phase), hissing) {
+                        (Some(BreathPhase::Exhale), true) => ("Good: keep it steady", theme::GREEN),
+                        (Some(BreathPhase::Exhale), false) => {
+                            ("Hiss a little louder, closer to the mic", theme::GOLD)
+                        }
+                        (Some(_), _) => ("Wait for the exhale", TEXT_DIM),
+                        _ => ("Make an 'sss' to test the level", TEXT_DIM),
+                    };
+                    ui.label(RichText::new(msg.0).color(msg.1));
+                    ui.add_space(6.0);
+                    ui.label(section("This breath"));
+                    let cyc = state.map(|s| s.cycle as usize);
+                    let frames: &[Frame] = cyc
+                        .and_then(|c| self.breath.exhales.get(c))
+                        .map_or(&[], |v| v.as_slice());
+                    scope::loudness_curve(
+                        ui,
+                        frames,
+                        Vec2::new(ui.available_width(), 120.0),
+                        theme::TEAL,
+                    );
+                    ui.label(dim("Aim for a long, flat line: the longer and steadier the hiss, the higher the score."));
+                    let plan = self.breath.plan;
+                    ui.label(dim(format!(
+                        "Plan: in {:.0} s · hold {:.0} s · out {:.0} s × {}",
+                        plan.inhale_secs, plan.hold_secs, plan.exhale_secs, plan.cycles
+                    )));
+                });
+            }
         });
         if let Some(r) = self.breath.result.clone() {
             theme::card(ui, Some(theme::score_color(r.overall_score)), |ui| {
@@ -862,13 +1030,18 @@ impl VocalForgeApp {
 
     fn range_ui(&mut self, ui: &mut egui::Ui) {
         let phase = self.range.att.phase;
-        ui.horizontal(|ui| {
+        control_rows(ui, 860.0, 2, |ui, group| {
+            if group == 1 {
+                let hint = "Slide from your lowest comfortable note to your highest. \
+                            Hold each end for a third of a second.";
+                ui.add(egui::Label::new(dim(hint)).wrap());
+                return;
+            }
             match self.run_button(ui, phase, "Start exploring") {
                 Run::Start => self.start_range(),
                 Run::Stop => self.finish_range(),
                 Run::None => {}
             }
-            ui.label(dim("Slide from your lowest comfortable note to your highest. Hold each end for a third of a second."));
         });
         let now = self.now();
         let mut s = Scope::new("range", &self.trace, now);
@@ -883,22 +1056,25 @@ impl VocalForgeApp {
         let cur = self.latest.and_then(|f| f.hz).map(hz_to_midi);
         theme::card(ui, None, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                for (label, hz) in [("Lowest held", t.lowest_hz), ("Highest held", t.highest_hz)] {
-                    ui.vertical(|ui| {
-                        ui.label(section(label));
-                        ui.label(
-                            RichText::new(
-                                NoteReading::from_hz(hz.unwrap_or(0.0))
-                                    .map_or("—".into(), |n| n.label()),
-                            )
-                            .size(28.0)
-                            .strong(),
-                        );
-                    });
-                    ui.add_space(24.0);
-                }
-                if let Some(sp) = t.span_semitones() {
+            control_rows(ui, 640.0, 2, |ui, group| {
+                if group == 0 {
+                    for (label, hz) in
+                        [("Lowest held", t.lowest_hz), ("Highest held", t.highest_hz)]
+                    {
+                        ui.vertical(|ui| {
+                            ui.label(section(label));
+                            ui.label(
+                                RichText::new(
+                                    NoteReading::from_hz(hz.unwrap_or(0.0))
+                                        .map_or("—".into(), |n| n.label()),
+                                )
+                                .size(28.0)
+                                .strong(),
+                            );
+                        });
+                        ui.add_space(24.0);
+                    }
+                } else if let Some(sp) = t.span_semitones() {
                     ui.vertical(|ui| {
                         ui.label(section("Span"));
                         ui.label(
@@ -932,10 +1108,13 @@ impl VocalForgeApp {
     fn match_ui(&mut self, ui: &mut egui::Ui) {
         let phase = self.matching.att.phase;
         let idle = !self.matching.att.active();
-        ui.horizontal(|ui| {
-            let mut rounds = self.matching.rounds as u32;
-            ui.add_enabled(idle, egui::Slider::new(&mut rounds, 3..=10).text("rounds"));
-            self.matching.rounds = rounds as usize;
+        control_rows(ui, 560.0, 2, |ui, group| {
+            if group == 0 {
+                let mut rounds = self.matching.rounds as u32;
+                ui.add_enabled(idle, egui::Slider::new(&mut rounds, 3..=10).text("rounds"));
+                self.matching.rounds = rounds as usize;
+                return;
+            }
             match self.run_button(ui, phase, "Start game") {
                 Run::Start => self.start_match(),
                 Run::Stop => self.finish_match(),
@@ -956,18 +1135,22 @@ impl VocalForgeApp {
             .flatten();
 
         // Round pips and the prompt.
-        ui.horizontal(|ui| {
-            for i in 0..self.matching.rounds {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                let col = match self.matching.outcomes.get(i) {
-                    Some(o) if o.hit => theme::GREEN,
-                    Some(_) => theme::CORAL,
-                    None if running && i == self.matching.round => theme::ACCENT,
-                    None => theme::STROKE,
-                };
-                ui.painter().circle_filled(rect.center(), 7.0, col);
+        let prompt_size = if theme::is_phone(ui) { 20.0 } else { 24.0 };
+        control_rows(ui, 640.0, 2, |ui, group| {
+            if group == 0 {
+                for i in 0..self.matching.rounds {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    let col = match self.matching.outcomes.get(i) {
+                        Some(o) if o.hit => theme::GREEN,
+                        Some(_) => theme::CORAL,
+                        None if running && i == self.matching.round => theme::ACCENT,
+                        None => theme::STROKE,
+                    };
+                    ui.painter().circle_filled(rect.center(), 7.0, col);
+                }
+                ui.add_space(10.0);
+                return;
             }
-            ui.add_space(10.0);
             let (text, color) = match (running, self.matching.step) {
                 (false, _) => ("Hear a note, then sing it back".to_owned(), TEXT_DIM),
                 (true, MatchStep::Listen) => ("Listen…".to_owned(), theme::ACCENT),
@@ -980,7 +1163,7 @@ impl VocalForgeApp {
                     ("Missed it: next one".to_owned(), theme::CORAL)
                 }
             };
-            ui.label(RichText::new(text).size(24.0).strong().color(color));
+            ui.label(RichText::new(text).size(prompt_size).strong().color(color));
         });
 
         let lock = match self.matching.status {

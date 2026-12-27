@@ -1824,6 +1824,7 @@ mod tests {
     use super::*;
     use crate::db::UserInput;
     use crate::notes::midi_to_hz;
+    use crate::ui_range::RangeStep;
 
     fn app_with_user() -> VocalForgeApp {
         let db = Db::open_in_memory().unwrap();
@@ -2291,6 +2292,81 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Every exercise and every range-training exercise, at each stage of an
+    /// attempt.
+    #[test]
+    fn exercise_screens_fit_a_phone() {
+        const WIDTHS: [f32; 4] = [360.0, 390.0, 820.0, 1180.0];
+        let mut problems = Vec::new();
+        let mut check = |app: &mut VocalForgeApp, stage: &str| {
+            for width in WIDTHS {
+                let screen = app.screen;
+                for p in misfits(app, screen, width) {
+                    problems.push(format!("{screen:?}, {stage}, at {width}: {p}"));
+                }
+            }
+        };
+        let quiet = |t: f32| Frame::unvoiced(t, -70.0);
+        // The demo voice adds its label and a note.
+        let mut demo = app_with_user();
+        demo.use_demo_input();
+        for screen in ExerciseKind::ALL
+            .map(Screen::Exercise)
+            .into_iter()
+            .chain([Screen::Range])
+        {
+            demo.set_screen(screen);
+            check(&mut demo, "demo voice");
+        }
+        for kind in ExerciseKind::ALL {
+            let mut app = app_with_user();
+            app.set_screen(Screen::Exercise(kind));
+            // The longest result lists: ten rounds, eight breaths.
+            app.matching.rounds = 10;
+            app.breath.plan.cycles = 8;
+            let mut t = feed(&mut app, 0.0, 0.2, quiet);
+            check(&mut app, "ready");
+            app.start_current();
+            t = feed(&mut app, t, 0.5, quiet);
+            check(&mut app, "counting in");
+            // Off the note, so that the readout is at its widest.
+            let sung = |t: f32| Frame::voiced(t, 1000.0 + 9.0 * (t * 6.0).sin(), -22.0);
+            t = feed(&mut app, t, COUNT_IN_SECS + 3.0, sung);
+            check(&mut app, "under way");
+            t = feed(&mut app, t, 4.0, sung);
+            check(&mut app, "later");
+            feed(&mut app, t, 200.0, sung);
+            // The others end by themselves.
+            if kind == ExerciseKind::PitchRange {
+                app.stop_current();
+            }
+            check(&mut app, "finished");
+        }
+        for (i, exercise) in crate::range::EXERCISES.iter().enumerate() {
+            let mut app = app_with_user();
+            app.set_screen(Screen::Range);
+            app.range_training.selected = i;
+            let mut t = feed(&mut app, 0.0, 0.2, quiet);
+            check(&mut app, exercise.id);
+            app.start_current();
+            let mut seen = RangeStep::Pick;
+            while seen != RangeStep::Summary {
+                let (step, began) = (app.range_training.step, app.range_training.step_t);
+                if step != seen {
+                    seen = step;
+                    check(&mut app, &format!("{} {step:?}", exercise.id));
+                }
+                let session = app.range_training.session.expect("running");
+                let secs = session.exercise.contour.secs;
+                t = feed(&mut app, t, 0.25, |t| {
+                    let along = ((t - began) / secs).clamp(0.0, 1.0);
+                    Frame::voiced(t, midi_to_hz(session.target_at(along)), -22.0)
+                });
+            }
+        }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }
