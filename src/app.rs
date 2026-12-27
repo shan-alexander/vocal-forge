@@ -1,6 +1,6 @@
 //! The egui application: state, audio plumbing and the exercise state machines.
-//! Screens are drawn in [`crate::views`] (home, profiles, history, settings) and
-//! [`crate::ui_exercises`] (one screen per exercise).
+//! Screens are drawn in `views` (home, profiles, history, settings) and
+//! `ui_exercises` (one screen per exercise).
 
 use std::collections::HashMap;
 use std::time::Duration;
