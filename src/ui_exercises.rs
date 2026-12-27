@@ -109,6 +109,11 @@ fn countdown_overlay(ui: &egui::Ui, rect: Rect, att: &Attempt, now: f32, text: &
 }
 
 /// "Saved to history" / error line under a result.
+/// Says what the demo voice's results are worth, before anyone sings along.
+pub(crate) fn demo_note(ui: &mut egui::Ui) {
+    ui.label(dim("Demo voice: kept in History, not counted as progress."));
+}
+
 fn saved_line(ui: &mut egui::Ui, att: &Attempt) {
     match (&att.saved_id, &att.message) {
         (Some(_), _) => {
@@ -141,6 +146,9 @@ impl VocalForgeApp {
             }
         });
         ui.label(dim(kind.summary()));
+        if self.is_demo() {
+            demo_note(ui);
+        }
         if self.current_user.is_none() {
             ui.label(
                 RichText::new("No singer selected: results won't be saved.").color(theme::GOLD),

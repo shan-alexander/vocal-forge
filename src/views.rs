@@ -50,6 +50,15 @@ pub(crate) fn range_text(lo: f64, hi: f64) -> String {
     format!("{}–{} · {span}", fmt_note(Some(lo)), fmt_note(Some(hi)))
 }
 
+/// The exercise a history row is about, saying so if the demo voice sang it.
+fn result_title(r: &ExerciseResult) -> String {
+    let title = kind_title(&r.kind);
+    match r.metrics.get("demo_input").and_then(|v| v.as_bool()) {
+        Some(true) => format!("{title} (demo)"),
+        _ => title.to_string(),
+    }
+}
+
 /// One-line detail for a history row.
 pub(crate) fn result_detail(r: &ExerciseResult) -> String {
     let m = &r.metrics;
@@ -953,7 +962,7 @@ impl VocalForgeApp {
                         ui.end_row();
                         for r in &results {
                             ui.label(fmt_ts(&r.created_at));
-                            ui.label(kind_title(&r.kind));
+                            ui.label(result_title(r));
                             match r.metrics.get("overall_score").and_then(|v| v.as_f64()) {
                                 Some(s) => ui.label(
                                     RichText::new(format!("{s:.0}"))
@@ -1295,6 +1304,14 @@ mod tests {
         );
         assert_eq!(range_text(220.0, 233.08), "A3–A#3 · 1 semitones");
         assert_eq!(range_text(440.0, 440.0), "A4–A4 · 0 semitones");
+    }
+
+    #[test]
+    fn history_rows_say_when_the_demo_voice_sang() {
+        let title = |metrics| result_title(&row("humming", metrics));
+        assert_eq!(title(json!({"demo_input": true})), "Hum (demo)");
+        assert_eq!(title(json!({"demo_input": false})), "Hum");
+        assert_eq!(title(json!({})), "Hum");
     }
 
     #[test]

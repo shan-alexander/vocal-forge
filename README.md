@@ -80,7 +80,9 @@ that has disappeared falls back to the system default. Audio errors never panic.
 **Demo voice.** A built-in synthetic voice (harmonics, vibrato, a little breath
 noise and a 3 kHz formant, plus steady and hiss modes) stands in for a singer
 when there is no microphone. In each exercise it behaves like someone doing it,
-which makes the app testable and demo-able without a person.
+which makes the app testable and demo-able without a person. Its results are
+listed in History, marked *(demo)*, but never count towards a singer's
+bests, streaks, range or resume point.
 
 **History.** Per singer: totals, streaks, a sparkline and best score per
 exercise, the range map and the 40 most recent results. Timestamps are shown in
@@ -263,7 +265,8 @@ CREATE TABLE range_results (       -- v3: beside a range_* result (MIDI notes)
   local time (`localtime`).
 - `metrics` holds exercise-specific details as JSON, always including
   `overall_score` for scored exercises. Sparklines, bests and streaks are
-  computed from it with `json_extract`.
+  computed from it with `json_extract`. `demo_input: true` marks a result of the
+  demo voice; every progress query leaves those out.
 - Settings keys in use: `input_device`, `output_device`, `tone_volume`.
 
 ## Project layout
