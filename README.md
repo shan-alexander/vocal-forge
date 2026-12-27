@@ -40,7 +40,7 @@ singer.
 | Pitch range | Slide to your lowest and highest comfortable notes | Lowest and highest *held* notes (about 0.35 s within half a semitone) and the span |
 
 **Range training.** Nine low, high and whole-range exercises (scales and slides
-on vowels, hum, lip trill or a straw). Each starts inside your range and moves a
+on vowels, hum, lip trill or a straw), plus two control exercises. Each of the nine starts inside your range and moves a
 semitone after each clean round, at most 8 rounds, and your next session resumes
 just inside where you last sang cleanly. Two ranges are kept per singer, the
 notes *touched* and the notes held with *good quality*, shown on the piano strip
@@ -48,6 +48,11 @@ and day by day in History. The octave is strict here, and the microphone is
 ignored while the starting note plays. Quality is an uncalibrated guide, not a
 health check: see [docs/RANGE_TRAINING.md](docs/RANGE_TRAINING.md) for sources,
 rules and limits.
+
+The two control exercises stay on one comfortable note and never change a range.
+**Long soft ee** scores how steady and how long, not how loud, and remembers your
+best. **Swell and fade** looks for a smooth rise and fall on a steady pitch,
+comparing loudness only within that breath.
 
 Lip trill, humming and pitch match forgive singing the right note in a different
 octave. Every result is saved to the active singer's history; scores are stored
@@ -65,7 +70,8 @@ clarity. It is a rough, **uncalibrated** guide and is labelled that way.
 **Microphone calibration.** *Settings → Calibrate for your room* measures about
 three seconds of quiet and sets a loudness gate: `clamp(95th percentile + 8 dB,
 -70, -25)`. Sound under the gate is not treated as your voice. It is saved per
-singer (or for the session when no singer is selected).
+singer (or for the session when no singer is selected). With the demo voice on,
+the measurement is shown but not saved.
 
 **Devices and errors.** Choose the input and output device in Settings (saved).
 Opening devices never blocks the window; a missing or failing microphone shows
@@ -75,7 +81,9 @@ that has disappeared falls back to the system default. Audio errors never panic.
 **Demo voice.** A built-in synthetic voice (harmonics, vibrato, a little breath
 noise and a 3 kHz formant, plus steady and hiss modes) stands in for a singer
 when there is no microphone. In each exercise it behaves like someone doing it,
-which makes the app testable and demo-able without a person.
+which makes the app testable and demo-able without a person. Its results are
+listed in History, marked *(demo)*, but never count towards a singer's
+bests, streaks, range or resume point.
 
 **History.** Per singer: totals, streaks, a sparkline and best score per
 exercise, the range map and the 40 most recent results. Timestamps are shown in
@@ -93,12 +101,13 @@ xvfb-run -a -s "-screen 0 1280x1200x24" cargo run -- --tour ./vocal-forge-notes
 ### Command line
 
 ```
-vocal-forge [--demo] [--tour DIR]
+vocal-forge [--demo] [--phone] [--tour DIR]
 ```
 
 `--demo` starts with the synthetic voice. `--tour DIR` runs a scripted walk
 through every screen with the demo voice and a temporary database, saving
-screenshots into `DIR`, then exits.
+screenshots into `DIR`, then exits. `--phone` opens a phone-sized window (390 x 844
+points), alone or with either of the others.
 
 ## Stack
 
@@ -258,7 +267,8 @@ CREATE TABLE range_results (       -- v3: beside a range_* result (MIDI notes)
   local time (`localtime`).
 - `metrics` holds exercise-specific details as JSON, always including
   `overall_score` for scored exercises. Sparklines, bests and streaks are
-  computed from it with `json_extract`.
+  computed from it with `json_extract`. `demo_input: true` marks a result of the
+  demo voice; every progress query leaves those out.
 - Settings keys in use: `input_device`, `output_device`, `tone_volume`.
 
 ## Project layout
