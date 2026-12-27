@@ -17,6 +17,7 @@ use crate::range::{
 };
 use crate::scope::{self, Scope};
 use crate::theme::{self, TEXT_DIM, dim, display, section};
+use crate::ui_exercises::control_rows;
 
 /// Seconds the starting note plays before a round.
 pub(crate) const CUE_SECS: f32 = 1.2;
@@ -150,7 +151,8 @@ fn two_range_strip(ui: &mut egui::Ui, touched: Ends, good: Ends, now: Option<f32
 fn part_bar(ui: &mut egui::Ui, label: &str, value: f32) {
     ui.horizontal(|ui| {
         ui.add_sized([150.0, 16.0], egui::Label::new(label));
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(180.0, 9.0), Sense::hover());
+        let width = (ui.available_width() - 40.0).min(180.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(4), theme::STROKE);
         let filled = Rect::from_min_size(
@@ -580,22 +582,8 @@ impl VocalForgeApp {
     // ---- screen --------------------------------------------------------------
 
     pub(crate) fn range_training_screen(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if theme::quiet_button(ui, "‹  Home").clicked() {
-                self.set_screen(if self.current_user.is_some() {
-                    Screen::Home
-                } else {
-                    Screen::Welcome
-                });
-            }
-            ui.label(display("Range training", 28.0));
-            if let Some(u) = self.user() {
-                ui.label(dim(format!("for {}", u.name)));
-            }
-            if self.is_demo() {
-                theme::chip(ui, "demo voice", theme::GOLD);
-            }
-        });
+        let singer = self.user().map(|u| format!("for {}", u.name));
+        self.exercise_head(ui, "Range training", singer);
         ui.label(RichText::new(CARE).color(theme::GOLD));
         if self.is_demo() {
             crate::ui_exercises::demo_note(ui);
@@ -753,8 +741,11 @@ impl VocalForgeApp {
         };
         theme::card(ui, Some(theme::ACCENT), |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(display(exercise.contour.name, 22.0));
+            control_rows(ui, 560.0, 2, |ui, group| {
+                if group == 0 {
+                    ui.label(display(exercise.contour.name, 22.0));
+                    return;
+                }
                 ui.label(dim(if exercise.direction.is_control() {
                     format!("round {round} of {CONTROL_ROUNDS}")
                 } else {
@@ -827,12 +818,18 @@ impl VocalForgeApp {
                 }
                 let last = Some(&last);
                 let judged = exercise.sound.judges_tone();
-                ui.horizontal_top(|ui| {
-                    for end in last.into_iter().flat_map(|l| [l.low, l.high]).flatten() {
-                        ui.vertical(|ui| note_card(ui, end, judged));
-                        ui.add_space(30.0);
-                    }
-                });
+                let ends = last.into_iter().flat_map(|l| [l.low, l.high]).flatten();
+                // Two notes side by side need this much.
+                if ui.available_width() < 800.0 {
+                    ends.for_each(|end| note_card(ui, end, judged));
+                } else {
+                    ui.horizontal_top(|ui| {
+                        for end in ends {
+                            ui.vertical(|ui| note_card(ui, end, judged));
+                            ui.add_space(30.0);
+                        }
+                    });
+                }
                 if exercise.direction.is_control() {
                 } else if let Some(g) = last.and_then(|l| l.glide.as_ref()) {
                     ui.label(dim(format!(
