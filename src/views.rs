@@ -14,6 +14,9 @@ use crate::theme::{self, TEXT, TEXT_DIM, dim, display, section};
 
 /// Human title for a stored exercise id.
 pub(crate) fn kind_title(id: &str) -> String {
+    if let Some(e) = crate::range::exercise(id) {
+        return format!("Range: {}", e.contour.name);
+    }
     ExerciseKind::from_id(id).map_or_else(|| id.to_owned(), |k| k.short().to_owned())
 }
 
@@ -51,6 +54,20 @@ pub(crate) fn range_text(lo: f64, hi: f64) -> String {
 pub(crate) fn result_detail(r: &ExerciseResult) -> String {
     let m = &r.metrics;
     let s = |k: &str| m.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    if crate::range::exercise(&r.kind).is_some() {
+        let note = |key: &str| {
+            let midi = m.pointer(key).and_then(|v| v.as_i64())?;
+            Some(crate::notes::midi_name(midi as i32))
+        };
+        let touched: Vec<String> = ["/touched/low", "/touched/high"]
+            .iter()
+            .filter_map(|k| note(k))
+            .collect();
+        if touched.is_empty() {
+            return String::new();
+        }
+        return format!("reached {}", touched.join(" and "));
+    }
     match ExerciseKind::from_id(&r.kind) {
         Some(ExerciseKind::PitchRange) => match (s("lowest_note"), s("highest_note")) {
             (Some(a), Some(b)) => format!("{a} to {b}"),
@@ -223,10 +240,10 @@ impl VocalForgeApp {
                 ui.label(display("Let's set you up", 24.0));
                 ui.label(dim("Your name keeps your progress, streaks and microphone calibration separate from anyone else who uses this computer."));
                 ui.add_space(8.0);
-                self.profile_fields(ui);
+                let entered = self.profile_fields(ui);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Let's go").clicked() {
+                    if theme::primary_button(ui, "Let's go").clicked() || entered {
                         self.submit_form();
                         if self.current_user.is_some() {
                             self.set_screen(Screen::Home);
@@ -258,6 +275,8 @@ impl VocalForgeApp {
                 });
             });
             ui.add_space(16.0);
+            self.range_training_banner(ui);
+            ui.add_space(8.0);
             self.exercise_grid(ui, None);
             return;
         };
@@ -292,6 +311,8 @@ impl VocalForgeApp {
             self.plan_card(&mut cols[0], &data, plan_done);
             self.week_card(&mut cols[1], &data);
         });
+        ui.add_space(8.0);
+        self.range_training_banner(ui);
         ui.add_space(8.0);
         ui.label(section("Exercises"));
         self.exercise_grid(ui, Some(&data));
@@ -546,6 +567,20 @@ impl VocalForgeApp {
         }
     }
 
+    fn range_training_banner(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, Some(theme::TEAL), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Range training").clicked() {
+                    self.set_screen(Screen::Range);
+                }
+                ui.label(dim(
+                    "Low and high notes, a semitone at a time, from where you left off.",
+                ));
+            });
+        });
+    }
+
     fn range_card(&mut self, ui: &mut egui::Ui, data: &crate::app::HomeData) {
         theme::card(ui, None, |ui| {
             ui.set_width(ui.available_width());
@@ -564,30 +599,38 @@ impl VocalForgeApp {
                     }
                 }
             });
-            theme::piano_strip(
-                ui,
-                (36, 84),
-                range.map(|(a, b)| (hz_to_midi(a as f32), hz_to_midi(b as f32))),
-                None,
-                64.0,
-            );
+            // With range-training history, show both ranges; otherwise the
+            // Pitch range measurement on its own.
+            if !self.range_totals_strip(ui) {
+                theme::piano_strip(
+                    ui,
+                    (36, 84),
+                    range.map(|(a, b)| (hz_to_midi(a as f32), hz_to_midi(b as f32))),
+                    None,
+                    64.0,
+                );
+            }
         });
     }
 
     // ---- profiles ----------------------------------------------------------------------
 
-    /// Name / voice type / notes inputs shared by onboarding and the profile editor.
-    pub(crate) fn profile_fields(&mut self, ui: &mut egui::Ui) {
+    /// Name / voice type / notes inputs shared by onboarding and the profile
+    /// editor. Returns `true` when Enter was pressed in the name box.
+    pub(crate) fn profile_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut entered = false;
         egui::Grid::new("profile-form")
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
                 ui.label("Name");
-                ui.add(
+                let name = ui.add(
                     egui::TextEdit::singleline(&mut self.form.name)
+                        .id(egui::Id::unique("profile-name"))
                         .hint_text("What should we call you?")
                         .desired_width(240.0),
                 );
+                entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 ui.label("Voice type");
                 egui::ComboBox::from_id_salt("voice-type")
@@ -612,6 +655,7 @@ impl VocalForgeApp {
                 );
                 ui.end_row();
             });
+        entered
     }
 
     pub(crate) fn profiles(&mut self, ui: &mut egui::Ui) {
@@ -705,7 +749,7 @@ impl VocalForgeApp {
                     22.0,
                 ));
                 ui.add_space(4.0);
-                self.profile_fields(ui);
+                let entered = self.profile_fields(ui);
                 ui.horizontal(|ui| {
                     if theme::primary_button(
                         ui,
@@ -716,8 +760,13 @@ impl VocalForgeApp {
                         },
                     )
                     .clicked()
+                        || entered
                     {
                         self.submit_form();
+                        // A new singer is picked: go straight to practising.
+                        if editing.is_none() && self.form.error.is_none() {
+                            self.set_screen(Screen::Home);
+                        }
                     }
                     if editing.is_some() && theme::quiet_button(ui, "Cancel").clicked() {
                         self.form = ProfileForm::default();
@@ -836,6 +885,7 @@ impl VocalForgeApp {
             }
         });
         ui.add_space(10.0);
+        self.range_history_card(ui);
         ui.label(section("By exercise"));
         for k in ExerciseKind::ALL {
             let kstats = stats.by_kind.iter().find(|s| s.kind == k.id());
@@ -1274,5 +1324,39 @@ mod tests {
             assert_eq!(result_detail(&row(k, json!({}))), "", "{k}");
             let _ = result_detail(&row(k, serde_json::Value::Null));
         }
+    }
+
+    #[test]
+    fn enter_in_the_name_box_creates_the_singer_and_goes_home() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let mut app = VocalForgeApp::with_db(Some(db), "m".into(), None);
+        let ctx = egui::Context::default();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |app: &mut VocalForgeApp, events: Vec<egui::Event>, focus: bool| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.welcome(ui);
+                if focus {
+                    let name = egui::Id::unique("profile-name");
+                    ui.ctx().memory_mut(|m| m.request_focus(name));
+                }
+            });
+            output.textures_delta.clear();
+        };
+        app.form.name = "Sean".into();
+        frame(&mut app, Vec::new(), true);
+        frame(&mut app, Vec::new(), false);
+        frame(&mut app, vec![enter], false);
+        assert_eq!(app.user().map(|u| u.name.as_str()), Some("Sean"));
+        assert_eq!(app.screen, Screen::Home);
     }
 }

@@ -15,6 +15,7 @@ use crate::app::{Phase, Screen, VocalForgeApp};
 use crate::db::{NewResult, UserInput};
 use crate::exercises::ExerciseKind;
 use crate::scoring::BreathingPlan;
+use crate::ui_range::RangeStep;
 
 /// One scripted action.
 pub(crate) enum TourStep {
@@ -117,6 +118,37 @@ fn script() -> VecDeque<TourStep> {
         Stop,
         Wait(1.0),
         Shot("16-pitch-range-result"),
+        // Range training: the picker, a low exercise and a high one.
+        Go(Screen::Range),
+        Wait(0.8),
+        Shot("22-range-picker"),
+        Start,
+        Wait(0.7),
+        Shot("23-range-cue"),
+        Wait(0.8 + 7.6),
+        Shot("24-range-low-live"),
+        Wait(1.8),
+        Shot("25-range-low-round"),
+        Wait(3.0 + 1.5 + 8.4 + 1.0),
+        Stop,
+        Wait(1.0),
+        Shot("26-range-low-summary"),
+        Setup(|a| {
+            a.range_training.reset();
+            a.range_training.selected = 4;
+        }),
+        Wait(0.5),
+        Start,
+        Wait(1.5 + 4.8),
+        Shot("27-range-high-live"),
+        Wait(5.5),
+        Shot("28-range-high-round"),
+        Stop,
+        Wait(1.0),
+        Shot("29-range-high-summary"),
+        Setup(|a| a.range_training.reset()),
+        Wait(0.5),
+        Shot("30-range-two-ranges"),
         // Home again (now with today's progress), history, settings + calibration.
         Go(Screen::Home),
         Wait(1.0),
@@ -244,6 +276,11 @@ impl VocalForgeApp {
             Screen::Exercise(ExerciseKind::PitchRange) => self.range.att.phase,
             Screen::Exercise(ExerciseKind::PitchMatch) => self.matching.att.phase,
             Screen::Settings => self.calib.att.phase,
+            Screen::Range => match self.range_training.step {
+                RangeStep::Pick => Phase::Idle,
+                RangeStep::Summary => Phase::Done,
+                _ => Phase::Running,
+            },
             _ => Phase::Idle,
         }
     }
@@ -258,6 +295,7 @@ impl VocalForgeApp {
             Screen::Exercise(ExerciseKind::PitchRange) => self.start_range(),
             Screen::Exercise(ExerciseKind::PitchMatch) => self.start_match(),
             Screen::Settings => self.start_calibration(),
+            Screen::Range => self.start_range_training(),
             _ => {}
         }
     }
@@ -271,6 +309,7 @@ impl VocalForgeApp {
             Screen::Exercise(ExerciseKind::Breathing) => self.finish_breathing(false),
             Screen::Exercise(ExerciseKind::PitchRange) => self.finish_range(),
             Screen::Exercise(ExerciseKind::PitchMatch) => self.finish_match(),
+            Screen::Range => self.finish_range_training(),
             _ => self.cancel_attempts(),
         }
     }

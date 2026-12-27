@@ -495,6 +495,19 @@ pub fn analyze_trill(
     contour: &Contour,
     secs: f32,
 ) -> Option<TrillResult> {
+    analyze_glide(frames, start_hz, contour, secs, 1.0, true)
+}
+
+/// [`analyze_trill`] with the pattern's semitones multiplied by `scale`, and a
+/// choice of whether singing an octave away is forgiven (`fold_octaves`).
+pub fn analyze_glide(
+    frames: &[Frame],
+    start_hz: f32,
+    contour: &Contour,
+    secs: f32,
+    scale: f32,
+    fold_octaves: bool,
+) -> Option<TrillResult> {
     let secs = secs.max(0.5);
     let inside: Vec<&Frame> = frames
         .iter()
@@ -509,7 +522,16 @@ pub fn analyze_trill(
     }
     let errs: Vec<f32> = voiced
         .iter()
-        .map(|(t, hz)| fold_octave(cents_between(contour.hz_at(start_hz, t / secs), *hz)))
+        .map(|(t, hz)| {
+            let semitones = contour.semitones_at(t / secs) * scale;
+            let target = midi_to_hz(hz_to_midi(start_hz) + semitones);
+            let cents = cents_between(target, *hz);
+            if fold_octaves {
+                fold_octave(cents)
+            } else {
+                cents
+            }
+        })
         .collect();
     let mean_abs = errs.iter().map(|e| e.abs()).sum::<f32>() / errs.len() as f32;
     let on = errs.iter().filter(|e| e.abs() <= 100.0).count() as f32 / errs.len() as f32;

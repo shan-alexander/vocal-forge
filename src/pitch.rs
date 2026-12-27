@@ -27,6 +27,9 @@ pub struct Yin {
     window: usize,
     /// Signals quieter than this RMS are treated as silence.
     silence_rms: f32,
+    /// Set by [`Yin::for_range`]: check longer lags before trusting a low note,
+    /// and report nothing outside the advertised limits.
+    range_guard: bool,
     diff: Vec<f32>,
 }
 
@@ -35,6 +38,39 @@ impl Yin {
     pub const DEFAULT_MIN_HZ: f32 = 60.0;
     /// Highest frequency the default voice detector looks for (around C6).
     pub const DEFAULT_MAX_HZ: f32 = 1100.0;
+
+    /// Lowest frequency the range-training detector looks for (about F#1).
+    pub const RANGE_MIN_HZ: f32 = 45.0;
+    /// Highest frequency the range-training detector reports (about F#6).
+    pub const RANGE_MAX_HZ: f32 = 1500.0;
+    /// It searches this high so that a note just above the ceiling is
+    /// rejected rather than reported an octave down.
+    const RANGE_SEARCH_HZ: f32 = 2200.0;
+    /// Above this pitch the short lags are too coarsely sampled to compare periods,
+    /// and a sung fundamental is rarely weak.
+    const GUARD_BELOW_HZ: f32 = 600.0;
+
+    /// A detector for range training, where the octave matters: it listens
+    /// lower and higher than [`Yin::for_voice`], and before trusting a lag it
+    /// checks whether twice that lag repeats much better, so a low note with a
+    /// weak fundamental is not reported an octave up.
+    ///
+    /// It costs about 1.8 times as much per frame as [`Yin::for_voice`].
+    ///
+    /// ```
+    /// use vocal_forge::pitch::Yin;
+    /// let mut yin = Yin::for_range(48_000);
+    /// // A G1 (49 Hz), below what the everyday detector looks for.
+    /// let x: Vec<f32> = (0..yin.frame_len())
+    ///     .map(|i| (std::f32::consts::TAU * 49.0 * i as f32 / 48_000.0).sin())
+    ///     .collect();
+    /// assert!((yin.detect(&x).unwrap().hz - 49.0).abs() < 0.5);
+    /// ```
+    pub fn for_range(sample_rate: u32) -> Self {
+        let mut yin = Self::new(sample_rate, Self::RANGE_MIN_HZ, Self::RANGE_SEARCH_HZ, 0.15);
+        yin.range_guard = true;
+        yin
+    }
 
     /// A detector tuned for the singing voice at `sample_rate`.
     pub fn for_voice(sample_rate: u32) -> Self {
@@ -66,6 +102,7 @@ impl Yin {
             tau_max,
             window,
             silence_rms: 1e-3,
+            range_guard: false,
             diff: vec![0.0; tau_max + 2],
         }
     }
@@ -135,12 +172,25 @@ impl Yin {
                 while tau + 1 < self.tau_max && self.diff[tau + 1] < self.diff[tau] {
                     tau += 1;
                 }
+                if self.range_guard {
+                    // A low note's dip is wide and noise ripples it, so take the
+                    // bottom of the whole dip rather than its first ripple.
+                    let end = (tau..self.tau_max)
+                        .find(|&t| self.diff[t] >= self.threshold)
+                        .unwrap_or(self.tau_max);
+                    tau = (tau..end)
+                        .min_by(|&a, &b| self.diff[a].total_cmp(&self.diff[b]))
+                        .unwrap_or(tau);
+                }
                 chosen = Some(tau);
                 break;
             }
             tau += 1;
         }
-        let tau = chosen?;
+        let mut tau = chosen?;
+        if self.range_guard && self.sample_rate / (2.0 * tau as f32) < Self::GUARD_BELOW_HZ {
+            tau = self.longer_period(tau);
+        }
         // Step 5: parabolic interpolation for sub-sample precision.
         let (s0, s1, s2) = (self.diff[tau - 1], self.diff[tau], self.diff[tau + 1]);
         let denom = s0 + s2 - 2.0 * s1;
@@ -151,10 +201,38 @@ impl Yin {
         };
         let period = tau as f32 + shift;
         let hz = self.sample_rate / period;
+        // A dip still falling at the last lag belongs to a note below the floor.
+        if self.range_guard && (hz > Self::RANGE_MAX_HZ || tau + 1 >= self.tau_max) {
+            return None;
+        }
         Some(PitchEstimate {
             hz,
             clarity: (1.0 - s1).clamp(0.0, 1.0),
         })
+    }
+
+    /// If the lag near twice (or three times) `tau` repeats far better than
+    /// `tau` does, `tau` was a harmonic and the longer lag is the period.
+    fn longer_period(&self, tau: usize) -> usize {
+        let here = self.diff[tau];
+        let mut best = tau;
+        for multiple in [2, 3] {
+            let centre = tau * multiple;
+            let slack = (centre / 32).max(2);
+            let lo = centre - slack;
+            let hi = (centre + slack).min(self.tau_max - 1);
+            if lo > hi {
+                break;
+            }
+            let near = (lo..=hi)
+                .min_by(|&a, &b| self.diff[a].total_cmp(&self.diff[b]))
+                .unwrap_or(lo);
+            let d = self.diff[near];
+            if d < 0.5 * self.diff[best] && here - d > 0.01 {
+                best = near;
+            }
+        }
+        best
     }
 }
 
@@ -447,5 +525,94 @@ mod tests {
         let x = sine(440.0, 48_000, 48_000, 1.0);
         assert!((ac_rms(&x) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
         assert_eq!(ac_rms(&[]), 0.0);
+    }
+
+    /// Note number to Hz, for readable test tables.
+    fn midi(m: i32) -> f32 {
+        440.0 * 2f32.powf((m as f32 - 69.0) / 12.0)
+    }
+
+    /// A tone with the given harmonic amplitudes and a little white noise.
+    fn partials(hz: f32, sr: u32, n: usize, amps: &[f32], noise: f32) -> Vec<f32> {
+        let mut seed = 12_345u32;
+        (0..n)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (seed >> 16) as f32 / 32_768.0 - 1.0;
+                let t = i as f32 / sr as f32;
+                let tone: f32 = amps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, a)| a * (TAU * hz * (k + 1) as f32 * t).sin())
+                    .sum();
+                0.2 * tone + noise * white
+            })
+            .collect()
+    }
+
+    const SINE: &[f32] = &[1.0];
+    const VOICE: &[f32] = &[1.0, 0.5, 0.33, 0.25, 0.2];
+    const WEAK_FUNDAMENTAL: &[f32] = &[0.1, 1.0, 0.2, 0.3];
+    const NO_FUNDAMENTAL: &[f32] = &[0.0, 1.0, 0.8, 0.5];
+
+    #[test]
+    fn range_detector_covers_g1_to_f6_in_the_right_octave() {
+        for sr in [44_100u32, 48_000] {
+            let mut yin = Yin::for_range(sr);
+            let n = yin.frame_len();
+            for noise in [0.005, 0.04] {
+                for note in 31..=89 {
+                    for amps in [SINE, VOICE] {
+                        let x = partials(midi(note), sr, n, amps, noise);
+                        let hz = yin.detect(&x).expect("pitch").hz;
+                        let cents = 1200.0 * (hz / midi(note)).log2();
+                        assert!(
+                            cents.abs() < 30.0,
+                            "{sr} note {note} noise {noise}: {cents:.0}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_notes_with_a_weak_or_missing_fundamental_keep_their_octave() {
+        for sr in [44_100u32, 48_000] {
+            let mut yin = Yin::for_range(sr);
+            let n = yin.frame_len();
+            // C2 up to C4.
+            for note in 36..=60 {
+                for amps in [WEAK_FUNDAMENTAL, NO_FUNDAMENTAL] {
+                    let x = partials(midi(note), sr, n, amps, 0.005);
+                    assert_within_1pct(yin.detect(&x).expect("pitch").hz, midi(note));
+                }
+            }
+        }
+        // The everyday detector reads the same weak-fundamental C2 an octave up.
+        let mut everyday = Yin::for_voice(48_000);
+        let x = partials(
+            midi(36),
+            48_000,
+            everyday.frame_len(),
+            WEAK_FUNDAMENTAL,
+            0.005,
+        );
+        assert_within_1pct(everyday.detect(&x).expect("pitch").hz, midi(37 + 11));
+    }
+
+    #[test]
+    fn range_detector_reports_nothing_outside_its_limits() {
+        for sr in [44_100u32, 48_000] {
+            let mut yin = Yin::for_range(sr);
+            let n = yin.frame_len();
+            // Below the floor (E1, F1) and above the ceiling (G6, G#6).
+            for note in [28, 29, 91, 92] {
+                for amps in [SINE, VOICE] {
+                    let x = partials(midi(note), sr, n, amps, 0.005);
+                    assert_eq!(yin.detect(&x), None, "{sr} note {note}");
+                }
+            }
+        }
     }
 }

@@ -65,6 +65,10 @@ const MAX_BACKLOG_SECS: f64 = 1.0;
 #[derive(Debug, Clone)]
 pub struct Tracker {
     yin: Yin,
+    /// Whether `yin` is the wider, octave-checking range-training detector.
+    range_mode: bool,
+    /// The last gate set, so changing detectors keeps it.
+    gate_db: Option<f32>,
     /// Input sample rate (before decimation).
     input_rate: u32,
     /// Input samples averaged into one detector sample.
@@ -93,6 +97,8 @@ impl Tracker {
             window: Vec::with_capacity(yin.frame_len()),
             pending: Vec::with_capacity(hop * 4),
             yin,
+            range_mode: false,
+            gate_db: None,
             input_rate: sr,
             decimate,
             hop,
@@ -115,7 +121,28 @@ impl Tracker {
 
     /// Set the loudness (dBFS, DC removed) below which audio counts as silence.
     pub fn set_gate_db(&mut self, db: f32) {
+        self.gate_db = Some(db);
         self.yin.set_silence_db(db);
+    }
+
+    /// Switch between the everyday detector ([`Yin::for_voice`]) and the
+    /// range-training one ([`Yin::for_range`]). Changing it starts the pitch
+    /// window afresh; asking for the current mode does nothing.
+    pub fn set_range_mode(&mut self, on: bool) {
+        if on == self.range_mode {
+            return;
+        }
+        let rate = self.input_rate / self.decimate as u32;
+        self.yin = if on {
+            Yin::for_range(rate)
+        } else {
+            Yin::for_voice(rate)
+        };
+        if let Some(db) = self.gate_db {
+            self.yin.set_silence_db(db);
+        }
+        self.range_mode = on;
+        self.window.clear();
     }
 
     /// Feed samples; returns the frames completed by them.
@@ -624,5 +651,28 @@ mod tests {
         assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 0.0), 1.0);
         assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 1.0), 3.0);
         assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 9.0), 3.0);
+    }
+
+    #[test]
+    fn range_mode_reaches_lower_and_higher_and_switches_back() {
+        fn last_pitch(tracker: &mut Tracker, hz: f32) -> Option<f32> {
+            let sr = tracker.sample_rate() as f32;
+            let x: Vec<f32> = (0..(sr * 0.2) as usize)
+                .map(|i| 0.3 * (std::f32::consts::TAU * hz * i as f32 / sr).sin())
+                .collect();
+            tracker.push(&x).last().and_then(|f| f.hz)
+        }
+        for sr in [44_100u32, 48_000, 96_000] {
+            let mut t = Tracker::new(sr);
+            t.set_gate_db(-50.0);
+            t.set_range_mode(true);
+            for hz in [49.0f32, 1318.5] {
+                let got = last_pitch(&mut t, hz).expect("pitch");
+                assert!((got / hz - 1.0).abs() < 0.01, "{sr}: {hz} read as {got}");
+            }
+            t.set_range_mode(false);
+            let got = last_pitch(&mut t, 220.0).expect("pitch");
+            assert!((got - 220.0).abs() < 2.0, "{sr}: {got}");
+        }
     }
 }

@@ -39,6 +39,16 @@ singer.
 | Pitch match (ear training) | Hear a note, sing it back; lock on and hold it for half a second | Per round: speed to lock and accuracy of the locked stretch; overall is the mean |
 | Pitch range | Slide to your lowest and highest comfortable notes | Lowest and highest *held* notes (about 0.35 s within half a semitone) and the span |
 
+**Range training.** Nine low, high and whole-range exercises (scales and slides
+on vowels, hum, lip trill or a straw). Each starts inside your range and moves a
+semitone after each clean round, at most 8 rounds, and your next session resumes
+just inside where you last sang cleanly. Two ranges are kept per singer, the
+notes *touched* and the notes held with *good quality*, shown on the piano strip
+and day by day in History. The octave is strict here, and the microphone is
+ignored while the starting note plays. Quality is an uncalibrated guide, not a
+health check: see [docs/RANGE_TRAINING.md](docs/RANGE_TRAINING.md) for sources,
+rules and limits.
+
 Lip trill, humming and pitch match forgive singing the right note in a different
 octave. Every result is saved to the active singer's history; scores are stored
 in `metrics.overall_score`.
@@ -189,7 +199,7 @@ If the database can't be opened, the app falls back to a temporary in-memory
 database and says so in the status bar. The status bar always shows where the
 data is stored.
 
-### Schema (version 2)
+### Schema (version 3)
 
 ```sql
 CREATE TABLE users (
@@ -213,7 +223,7 @@ CREATE TABLE sessions (
 CREATE TABLE exercise_results (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    kind            TEXT NOT NULL,   -- breathing, humming, lip_trill, crescendo, pitch_match, pitch_range
+    kind            TEXT NOT NULL,   -- breathing, humming, lip_trill, crescendo, pitch_match, pitch_range, range_*
     lowest_hz       REAL,
     highest_hz      REAL,
     resonance_score REAL,            -- humming only
@@ -226,10 +236,19 @@ CREATE TABLE settings (            -- v2: app-wide key/value
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE range_results (       -- v3: beside a range_* result (MIDI notes)
+    result_id   INTEGER PRIMARY KEY REFERENCES exercise_results(id) ON DELETE CASCADE,
+    good_low    INTEGER,           -- held with good quality
+    good_high   INTEGER,
+    clean_low   INTEGER,           -- last clean round, where next time resumes
+    clean_high  INTEGER
+);
 ```
 
-- Migration 2 only adds columns and a table, so version-1 databases upgrade in
-  place and keep their data. Each migration runs in a transaction.
+- Migrations 2 and 3 only add columns and tables, so older databases upgrade in
+  place and keep their data. Each migration runs in a transaction. Once
+  upgraded, an older build refuses to open the file.
 - Foreign keys are turned on for every connection (`PRAGMA foreign_keys = ON`),
   and the app checks that they are on.
 - Schema changes are ordered migrations tracked in `PRAGMA user_version`.
@@ -260,11 +279,15 @@ src/
 ├── spectrum.rs      FFT, singer's-formant ratio, HNR, resonance estimate
 ├── notes.rs         Hz <-> MIDI, note names, cents
 ├── analysis.rs      streaming tracker, crescendo scoring, pitch-range tracker
+├── quality.rs       how good a held note was
+├── range.rs         range-training exercise table and session rules
+├── ui_range.rs      range-training screen and range history
 ├── scoring.rs       breathing, humming, lip-trill, pitch-match and calibration scoring
 ├── synth.rs         reference sine and synthetic demo voice
 ├── exercises.rs     exercise catalogue, daily plan, match-target picker
 └── db.rs            SQLite schema, migrations, users, sessions, results, progress queries
 docs/VISION.md       roadmap from prototype to a world-class trainer
+docs/RANGE_TRAINING.md  sources, rules and limits of range training
 ```
 
 ## Next steps
