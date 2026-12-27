@@ -1895,6 +1895,32 @@ mod tests {
     }
 
     #[test]
+    fn a_demo_voice_run_is_saved_without_counting_for_the_singer() {
+        let mut app = app_with_user();
+        app.use_demo_input();
+        app.set_screen(Screen::Exercise(ExerciseKind::PitchRange));
+        let t = feed(&mut app, 0.0, 0.3, |t| Frame::unvoiced(t, -70.0));
+        app.start_range();
+        let t = feed(&mut app, t, COUNT_IN_SECS + 2.0, |t| {
+            Frame::voiced(t, midi_to_hz(45.0), -20.0)
+        });
+        feed(&mut app, t, 2.0, |t| {
+            Frame::voiced(t, midi_to_hz(77.0), -20.0)
+        });
+        app.finish_range();
+        assert!(app.range.att.saved_id.is_some());
+
+        let uid = app.current_user.unwrap();
+        let saved = app.db.as_ref().unwrap().recent_results(uid, 10).unwrap();
+        assert_eq!(saved.len(), 1, "it is still in the history list");
+        assert!(saved[0].lowest_hz.is_some());
+        let home = app.home_data().unwrap();
+        assert_eq!(home.range, (None, None), "it is not the singer's range");
+        assert_eq!(home.streaks.current, 0);
+        assert!(home.done_today.is_empty());
+    }
+
+    #[test]
     fn leaving_a_screen_cancels_and_never_saves() {
         let mut app = app_with_user();
         app.set_screen(Screen::Exercise(ExerciseKind::Crescendo));
