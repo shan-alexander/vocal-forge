@@ -570,13 +570,37 @@ impl Db {
                 )
                 .optional()?)
         };
+        let good = self.conn.query_row(
+            "SELECT MIN(g.good_low), MAX(g.good_high) FROM range_results g \
+             JOIN exercise_results r ON r.id = g.result_id \
+             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1",
+            [user_id],
+            |r| {
+                Ok(Ends {
+                    low: r.get(0)?,
+                    high: r.get(1)?,
+                })
+            },
+        )?;
         Ok(History {
+            good,
             measured,
             last_clean: Ends {
                 low: last("clean_low")?,
                 high: last("clean_high")?,
             },
         })
+    }
+
+    /// The longest steady soft hold this singer has managed, in seconds, from
+    /// the results of the exercise `kind`.
+    pub fn best_hold(&self, user_id: i64, kind: &str) -> Result<Option<f32>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(json_extract(r.metrics, '$.best_hold_secs')) FROM exercise_results r \
+             JOIN sessions s ON s.id = r.session_id WHERE s.user_id = ?1 AND r.kind = ?2",
+            params![user_id, kind],
+            |r| r.get(0),
+        )?)
     }
 
     /// A singer's range day by day, oldest first, from Pitch range and range

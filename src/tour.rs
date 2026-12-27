@@ -149,6 +149,34 @@ fn script() -> VecDeque<TourStep> {
         Setup(|a| a.range_training.reset()),
         Wait(0.5),
         Shot("30-range-two-ranges"),
+        // The two control exercises: a soft hold and a swell and fade.
+        Setup(|a| {
+            a.range_training.reset();
+            a.range_training.selected = 9;
+        }),
+        Wait(0.5),
+        Shot("31-hold-picker"),
+        Start,
+        Wait(1.5 + 9.0),
+        Shot("32-hold-live"),
+        Wait(11.6),
+        Shot("33-hold-round"),
+        Stop,
+        Wait(1.0),
+        Shot("34-hold-summary"),
+        Setup(|a| {
+            a.range_training.reset();
+            a.range_training.selected = 10;
+        }),
+        Wait(0.5),
+        Start,
+        Wait(1.5 + 7.5),
+        Shot("35-swell-live"),
+        Wait(5.6),
+        Shot("36-swell-round"),
+        Stop,
+        Wait(1.0),
+        Shot("37-swell-summary"),
         // Home again (now with today's progress), history, settings + calibration.
         Go(Screen::Home),
         Wait(1.0),

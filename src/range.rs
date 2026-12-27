@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::Frame;
+use crate::holds::{SwellReading, hold_is_clean, read_hold, read_swell};
 use crate::notes::midi_to_hz;
 use crate::quality::{NoteReading, read_note};
 use crate::scoring::{Contour, TrillResult, analyze_glide};
@@ -24,6 +25,8 @@ pub const ROUNDS: u32 = 8;
 pub const BEYOND_EDGE: i32 = 2;
 /// How far inside the last clean note the next session starts, in semitones.
 pub const WARM_UP: i32 = 2;
+/// Rounds in a soft-hold or swell session.
+pub const CONTROL_ROUNDS: u32 = 3;
 /// Hold asked of the end note before it can count as good quality, in seconds.
 pub const HOLD_SECS: f32 = 1.5;
 /// Singers follow a target a little late; each note is listened for this long after it.
@@ -38,17 +41,27 @@ pub enum Direction {
     Up,
     /// A slide across the whole range; both ends move.
     Both,
+    /// Soft, long notes around a comfortable pitch. Trains control; the range
+    /// is not changed.
+    Hold,
+    /// Swell and fade on one comfortable note (messa di voce).
+    Swell,
 }
 
 impl Direction {
     /// Whether the low end moves.
     pub fn works_low(self) -> bool {
-        self != Direction::Up
+        matches!(self, Direction::Down | Direction::Both)
     }
 
     /// Whether the high end moves.
     pub fn works_high(self) -> bool {
-        self != Direction::Down
+        matches!(self, Direction::Up | Direction::Both)
+    }
+
+    /// Whether this is a control exercise on a fixed, comfortable note.
+    pub fn is_control(self) -> bool {
+        matches!(self, Direction::Hold | Direction::Swell)
     }
 }
 
@@ -67,6 +80,8 @@ pub enum Sound {
     Oo,
     /// "foo".
     Foo,
+    /// "ah".
+    Ah,
 }
 
 impl Sound {
@@ -79,6 +94,7 @@ impl Sound {
             Sound::Ee => "\"ee\"",
             Sound::Oo => "\"oo\"",
             Sound::Foo => "\"foo\"",
+            Sound::Ah => "\"ah\"",
         }
     }
 
@@ -165,11 +181,12 @@ const FIVE_UP: &[(f32, f32)] = &[
     (0.92, 0.0),
     (1.0, 0.0),
 ];
+const ONE_NOTE: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 0.0)];
 const BOTTOM_TO_TOP: &[(f32, f32)] = &[(0.0, 0.0), (0.22, 0.0), (0.75, 1.0), (1.0, 1.0)];
 const TOP_TO_BOTTOM: &[(f32, f32)] = &[(0.0, 1.0), (0.22, 1.0), (0.75, 0.0), (1.0, 0.0)];
 
-/// Every range exercise, in menu order: low, high, then whole range.
-pub const EXERCISES: [RangeExercise; 9] = [
+/// Every exercise, in menu order: low, high, whole range, then control.
+pub const EXERCISES: [RangeExercise; 11] = [
     RangeExercise {
         id: "range_five_down_ee",
         direction: Direction::Down,
@@ -278,6 +295,30 @@ pub const EXERCISES: [RangeExercise; 9] = [
         hint: "Hum a light high note, then slide slowly down to a low one.",
         tip: "Easy at both ends. Rest when you feel tired.",
     },
+    RangeExercise {
+        id: "range_soft_hold_ee",
+        direction: Direction::Hold,
+        sound: Sound::Ee,
+        contour: Contour {
+            name: "Long soft ee",
+            points: ONE_NOTE,
+            secs: 20.0,
+        },
+        hint: "Hold one comfortable note as long as is easy, as softly as stays steady.",
+        tip: "Stop before you run short of breath. Softer is fine; strain is not.",
+    },
+    RangeExercise {
+        id: "range_swell_fade",
+        direction: Direction::Swell,
+        sound: Sound::Ah,
+        contour: Contour {
+            name: "Swell and fade",
+            points: ONE_NOTE,
+            secs: 12.0,
+        },
+        hint: "On one breath, start soft, grow to moderately loud, and fade back.",
+        tip: "A small, smooth swell is enough. Never shout the middle.",
+    },
 ];
 
 /// Look an exercise up by its stored id.
@@ -307,9 +348,26 @@ impl Ends {
 pub struct History {
     /// The measured comfortable range.
     pub measured: Ends,
+    /// Every note ever held with good quality, lowest and highest.
+    pub good: Ends,
     /// The furthest notes of the last clean rounds of this exercise (or, if it
     /// is new to them, of any exercise at that end).
     pub last_clean: Ends,
+}
+
+impl History {
+    /// A note well inside what this singer can already do: the middle of the
+    /// good-quality range if it spans a third or more, else of the measured
+    /// range. `None` if neither is known.
+    pub fn comfortable(&self) -> Option<i32> {
+        let mid = |e: Ends, span: i32| {
+            let (low, high) = e.low.zip(e.high)?;
+            (high - low >= span).then_some((low + high) / 2)
+        };
+        mid(self.good, 4)
+            .or_else(|| mid(self.measured, 0))
+            .or_else(|| mid(self.good, 0))
+    }
 }
 
 /// Where a session is.
@@ -357,6 +415,7 @@ impl Session {
         let History {
             measured,
             last_clean,
+            ..
         } = history;
         let both = exercise.direction == Direction::Both;
         // Start well inside: just past the last clean note, else 5 semitones
@@ -381,15 +440,24 @@ impl Session {
                     .map(|n| (n - inside).max(middle.unwrap_or(n - inside)))
             })
             .or_else(|| chosen.map(|n| if both { n + 6 } else { n }));
+        // Control exercises stay on one comfortable note.
+        let comfortable = history.comfortable().or(chosen);
         let (low, high) = match exercise.direction {
+            Direction::Hold | Direction::Swell => (comfortable?, comfortable?),
             Direction::Down => (low?, low?),
             Direction::Up => (high?, high?),
             Direction::Both => (low?, high?.max(low? + 5)),
         };
         let edge_low = [measured.low, last_clean.low].into_iter().flatten().min();
         let edge_high = [measured.high, last_clean.high].into_iter().flatten().max();
+        let still = exercise.direction.is_control();
         let cap_low = edge_low.map_or(low - 7, |n| n - BEYOND_EDGE);
         let cap_high = edge_high.map_or(high + 7, |n| n + BEYOND_EDGE);
+        let (cap_low, cap_high) = if still {
+            (low, high)
+        } else {
+            (cap_low, cap_high)
+        };
         let low = low.clamp(LOWEST_NOTE, HIGHEST_NOTE);
         let high = high.clamp(LOWEST_NOTE, HIGHEST_NOTE);
         Some(Session {
@@ -410,7 +478,7 @@ impl Session {
         let low = (self.start_low - self.out).max(self.cap_low);
         let high = (self.start_high + self.out).min(self.cap_high);
         match self.exercise.direction {
-            Direction::Down => (low, low),
+            Direction::Down | Direction::Hold | Direction::Swell => (low, low),
             Direction::Up => (high, high),
             Direction::Both => (low, high),
         }
@@ -420,7 +488,7 @@ impl Session {
     pub fn placement(&self) -> (i32, f32) {
         let (low, high) = self.edges();
         match self.exercise.direction {
-            Direction::Down => (low, 1.0),
+            Direction::Down | Direction::Hold | Direction::Swell => (low, 1.0),
             Direction::Up => (high - self.exercise.contour.range().1 as i32, 1.0),
             Direction::Both => (low, (high - low) as f32),
         }
@@ -442,6 +510,15 @@ impl Session {
         self.stage == Stage::Done
     }
 
+    /// The most rounds this session can run.
+    pub fn max_rounds(&self) -> u32 {
+        if self.exercise.direction.is_control() {
+            CONTROL_ROUNDS
+        } else {
+            ROUNDS
+        }
+    }
+
     fn can_go_further(&self) -> bool {
         let (low, high) = self.edges();
         (self.exercise.direction.works_low() && low > self.cap_low)
@@ -456,6 +533,13 @@ impl Session {
             return;
         }
         self.round += 1;
+        if self.exercise.direction.is_control() {
+            // A fixed note and a fixed number of rounds.
+            if self.round >= CONTROL_ROUNDS {
+                self.stage = Stage::Done;
+            }
+            return;
+        }
         self.stage = match self.stage {
             Stage::Climb | Stage::Retry if clean => {
                 if self.can_go_further() {
@@ -496,6 +580,18 @@ pub struct RoundReading {
     pub glide: Option<TrillResult>,
     /// Whether the round was clean enough to move on.
     pub clean: bool,
+    /// The note and reading of a control exercise. These never set `low` or
+    /// `high`, so they cannot widen a range.
+    pub control: Option<(i32, ControlReading)>,
+}
+
+/// What a round of a control exercise showed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ControlReading {
+    /// A long soft note.
+    Hold(NoteReading),
+    /// A swell and fade; `None` if there was too little to judge.
+    Swell(Option<SwellReading>),
 }
 
 impl RoundReading {
@@ -543,6 +639,9 @@ fn hold_of(contour: &Contour, value: f32) -> Option<(f32, f32)> {
 /// not include anything heard while the reference note was sounding.
 pub fn read_round(session: &Session, frames: &[Frame], middle_db: Option<f32>) -> RoundReading {
     let exercise = session.exercise;
+    if exercise.direction.is_control() {
+        return read_control(session, frames);
+    }
     let contour = &exercise.contour;
     let (root, scale) = session.placement();
     let (bottom, top) = contour.range();
@@ -590,6 +689,28 @@ pub fn read_round(session: &Session, frames: &[Frame], middle_db: Option<f32>) -
         high,
         glide,
         clean,
+        control: None,
+    }
+}
+
+fn read_control(session: &Session, frames: &[Frame]) -> RoundReading {
+    let (note, _) = session.edges();
+    let (reading, clean) = if session.exercise.direction == Direction::Swell {
+        let swell = read_swell(frames, note);
+        (
+            ControlReading::Swell(swell),
+            swell.is_some_and(|s| s.clean()),
+        )
+    } else {
+        let hold = read_hold(frames, note);
+        (ControlReading::Hold(hold), hold_is_clean(&hold))
+    };
+    RoundReading {
+        low: None,
+        high: None,
+        glide: None,
+        clean,
+        control: Some((note, reading)),
     }
 }
 
@@ -656,7 +777,7 @@ mod tests {
 
     #[test]
     fn every_exercise_reads_a_true_performance_clean_and_an_octave_off_as_nothing() {
-        for e in &EXERCISES {
+        for e in EXERCISES.iter().filter(|e| !e.direction.is_control()) {
             let session = Session::new(e, measured(45, 64), None).expect("session");
             let frames = sing(&session, 0);
             let reading = read_round(&session, &frames, middle_level(&frames));
@@ -760,6 +881,37 @@ mod tests {
         assert_eq!(start("range_five_down_ee").0, 40);
         assert_eq!(start("range_octave_slide_oo").1, 65);
         assert_eq!(start("range_slide_up_straw"), (40, 65));
+    }
+
+    #[test]
+    fn control_exercises_stay_on_one_comfortable_note_and_move_no_range() {
+        for id in ["range_soft_hold_ee", "range_swell_fade"] {
+            let history = History {
+                good: Ends {
+                    low: Some(48),
+                    high: Some(60),
+                },
+                ..measured(40, 70)
+            };
+            let mut s = Session::new(get(id), history, Some(70)).unwrap();
+            for _ in 0..CONTROL_ROUNDS {
+                assert_eq!(s.edges(), (54, 54), "{id}");
+                let reading = read_round(&s, &sing(&s, 0), None);
+                assert_eq!(reading.touched(), Ends::default());
+                assert_eq!(reading.good(s.exercise.sound), Ends::default());
+                s.advance(true);
+            }
+            assert!(s.done(), "{id}");
+        }
+        let narrow = History {
+            good: Ends {
+                low: Some(50),
+                high: Some(51),
+            },
+            ..measured(40, 70)
+        };
+        assert_eq!(narrow.comfortable(), Some(55));
+        assert_eq!(History::default().comfortable(), None);
     }
 
     #[test]
