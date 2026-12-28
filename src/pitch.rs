@@ -6,6 +6,8 @@
 //! cumulative-mean-normalised difference (CMND), an absolute threshold,
 //! and parabolic interpolation around the chosen lag.
 
+use crate::spectrum::Radix2Fft;
+
 /// A single pitch estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchEstimate {
@@ -31,6 +33,9 @@ pub struct Yin {
     /// and report nothing outside the advertised limits.
     range_guard: bool,
     diff: Vec<f32>,
+    fft: Radix2Fft,
+    re: Vec<f32>,
+    im: Vec<f32>,
 }
 
 impl Yin {
@@ -95,6 +100,8 @@ impl Yin {
         let tau_max = (sr / min_hz).ceil() as usize + 1;
         // Integrate over at least two periods of the lowest pitch.
         let window = tau_max.max(256);
+        let fft = Radix2Fft::new(window + tau_max + 1);
+        let fft_len = fft.len();
         Self {
             sample_rate: sr,
             threshold,
@@ -104,6 +111,9 @@ impl Yin {
             silence_rms: 1e-3,
             range_guard: false,
             diff: vec![0.0; tau_max + 2],
+            fft,
+            re: vec![0.0; fft_len],
+            im: vec![0.0; fft_len],
         }
     }
 
@@ -136,22 +146,20 @@ impl Yin {
             return None;
         }
         let x = &samples[samples.len() - need..];
-        if ac_rms(&x[..self.window]) < self.silence_rms {
+        let w = self.window;
+        let dc = mean(&x[..w]);
+        let rms = rms_around(&x[..w], dc);
+        if !rms.is_finite() || rms < self.silence_rms {
             return None;
         }
 
-        let w = self.window;
         let top = self.tau_max + 1;
-        // Step 1+2: squared difference d(tau).
-        self.diff[0] = 0.0;
-        for tau in 1..=top {
-            let mut acc = 0.0f32;
-            let (a, b) = (&x[..w], &x[tau..tau + w]);
-            for (p, q) in a.iter().zip(b) {
-                let d = p - q;
-                acc += d * d;
-            }
-            self.diff[tau] = acc;
+        // Step 1+2: squared difference d(tau) = E0 + E(tau) - 2*R(tau) via FFT
+        // cross-correlation (YIN paper, Section II.B, Eq. 7). Subtracting the
+        // window mean leaves every difference x[j] - x[j + tau] unchanged while
+        // preventing DC offset from swamping the energy terms.
+        if !self.fill_squared_diff(x, w, top, dc) {
+            return None;
         }
         // Step 3: cumulative mean normalised difference d'(tau).
         let mut running = 0.0f32;
@@ -209,6 +217,75 @@ impl Yin {
             hz,
             clarity: (1.0 - s1).clamp(0.0, 1.0),
         })
+    }
+
+    /// Compute `self.diff[1..=top]` via a packed real-to-complex FFT cross-correlation.
+    /// Returns `false` if any sample in `x[..w + top]` is non-finite.
+    fn fill_squared_diff(&mut self, x: &[f32], w: usize, top: usize, dc: f32) -> bool {
+        let len = w + top;
+        let n = self.fft.len();
+        // Pack a[j] = centered[j] (j < w) into re, b[j] = centered[j] (j < len) into im.
+        for j in 0..w {
+            let c = x[j] - dc;
+            self.re[j] = c;
+            self.im[j] = c;
+        }
+        for j in w..len {
+            self.re[j] = 0.0;
+            self.im[j] = x[j] - dc;
+        }
+        self.re[len..n].fill(0.0);
+        self.im[len..n].fill(0.0);
+
+        // Sliding window energies in f64 to avoid cumulative drift.
+        let mut e0 = 0.0f64;
+        for &v in &self.im[..w] {
+            let vf = v as f64;
+            e0 += vf * vf;
+        }
+        let mut e_tau = e0;
+        self.diff[0] = 0.0;
+        for tau in 1..=top {
+            let out = self.im[tau - 1] as f64;
+            let inc = self.im[w + tau - 1] as f64;
+            e_tau += inc * inc - out * out;
+            self.diff[tau] = (e0 + e_tau) as f32;
+        }
+        if !e_tau.is_finite() {
+            return false;
+        }
+
+        // Forward FFT of z = a + i*b, unpack conj(A* * B) so a second forward
+        // FFT computes N * Re(IFFT(A* * B)) = N * (a ★ b).
+        self.fft.forward(&mut self.re, &mut self.im);
+        self.re[0] *= self.im[0];
+        self.im[0] = 0.0;
+        let half = n / 2;
+        self.re[half] *= self.im[half];
+        self.im[half] = 0.0;
+        for k in 1..half {
+            let mirror = n - k;
+            let (r1, i1) = (self.re[k], self.im[k]);
+            let (r2, i2) = (self.re[mirror], self.im[mirror]);
+            let ar = 0.5 * (r1 + r2);
+            let ai = 0.5 * (i1 - i2);
+            let br = 0.5 * (i1 + i2);
+            let bi = 0.5 * (r2 - r1);
+            let cr = ar * br + ai * bi;
+            let ci = ar * bi - ai * br;
+            // Store conj(C[k]) at k and conj(C[mirror]) = C[k] at mirror.
+            self.re[k] = cr;
+            self.im[k] = -ci;
+            self.re[mirror] = cr;
+            self.im[mirror] = ci;
+        }
+        self.fft.forward(&mut self.re, &mut self.im);
+
+        let two_over_n = 2.0 / n as f32;
+        for tau in 1..=top {
+            self.diff[tau] = (self.diff[tau] - two_over_n * self.re[tau]).max(0.0);
+        }
+        true
     }
 
     /// If the lag near twice (or three times) `tau` repeats far better than
@@ -623,5 +700,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fft_squared_diff_matches_direct_formula() {
+        let sr = 48_000;
+        for mut yin in [Yin::for_voice(sr), Yin::for_range(sr)] {
+            let need = yin.frame_len();
+            let w = yin.window;
+            let top = yin.tau_max + 1;
+
+            // Harmonic tone + large DC offset + small noise.
+            let mut rng = Lcg(0x5eed_cafe);
+            let x: Vec<f32> = (0..need)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    5.0 + 0.02 * (TAU * 146.83 * t).sin()
+                        + 0.01 * (TAU * 293.66 * t).sin()
+                        + 0.002 * rng.range(-1.0, 1.0)
+                })
+                .collect();
+
+            let dc = mean(&x[..w]);
+            assert!(yin.fill_squared_diff(&x, w, top, dc));
+
+            let mut max_ref = 0.0f32;
+            let mut max_err = 0.0f32;
+            for tau in 1..=top {
+                let direct: f32 = x[..w]
+                    .iter()
+                    .zip(&x[tau..tau + w])
+                    .map(|(a, b)| {
+                        let d = a - b;
+                        d * d
+                    })
+                    .sum();
+                max_ref = max_ref.max(direct);
+                max_err = max_err.max((yin.diff[tau] - direct).abs());
+            }
+            assert!(
+                max_err <= max_ref * 1e-4,
+                "FFT d(tau) drifted from direct sum: max_err={max_err}, max_ref={max_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_sample_in_tail_returns_none() {
+        let mut yin = Yin::for_voice(48_000);
+        let mut x = harmonic(220.0, 48_000, yin.frame_len());
+        let tail_idx = yin.window + 10;
+        x[tail_idx] = f32::NAN;
+        assert!(yin.detect(&x).is_none());
+        x[tail_idx] = f32::INFINITY;
+        assert!(yin.detect(&x).is_none());
     }
 }

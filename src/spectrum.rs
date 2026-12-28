@@ -21,79 +21,44 @@ pub const RING_HI_HZ: f32 = 4_000.0;
 /// Voice band used as the denominator, Hz.
 pub const VOICE_BAND_HZ: (f32, f32) = (80.0, 8_000.0);
 
-/// Reusable radix-2 FFT with a Hann window.
+/// Reusable in-place radix-2 Cooley-Tukey FFT with precomputed twiddle tables.
 #[derive(Debug, Clone)]
-pub struct Spectrum {
+pub(crate) struct Radix2Fft {
     n: usize,
-    window: Vec<f32>,
-    re: Vec<f32>,
-    im: Vec<f32>,
     cos: Vec<f32>,
     sin: Vec<f32>,
 }
 
-impl Spectrum {
-    /// An FFT of `n` points; `n` is rounded up to a power of two (minimum 16).
-    pub fn new(n: usize) -> Self {
+impl Radix2Fft {
+    /// Plan an FFT of `n` points, rounded up to a power of two (minimum 16).
+    pub(crate) fn new(n: usize) -> Self {
         let n = n.max(16).next_power_of_two();
-        let window = (0..n)
-            .map(|i| 0.5 - 0.5 * (TAU * i as f32 / n as f32).cos())
-            .collect();
         let cos = (0..n / 2)
             .map(|k| (TAU * k as f32 / n as f32).cos())
             .collect();
         let sin = (0..n / 2)
             .map(|k| -(TAU * k as f32 / n as f32).sin())
             .collect();
-        Self {
-            n,
-            window,
-            re: vec![0.0; n],
-            im: vec![0.0; n],
-            cos,
-            sin,
-        }
+        Self { n, cos, sin }
     }
 
     /// Transform length in samples.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.n
     }
 
-    /// Always false (the transform has at least 16 points).
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
-    /// Windowed power spectrum of the **last** `len()` samples (zero-padded at
-    /// the front if fewer are given). Fills `power[0..=n/2]`.
-    pub fn power(&mut self, samples: &[f32], power: &mut Vec<f32>) {
-        let take = samples.len().min(self.n);
-        let src = &samples[samples.len() - take..];
-        let pad = self.n - take;
-        for i in 0..self.n {
-            let v = if i < pad { 0.0 } else { src[i - pad] };
-            self.re[i] = if v.is_finite() {
-                v * self.window[i]
-            } else {
-                0.0
-            };
-            self.im[i] = 0.0;
-        }
-        self.fft_in_place();
-        power.clear();
-        power.extend((0..=self.n / 2).map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k]));
-    }
-
-    fn fft_in_place(&mut self) {
+    /// Forward complex DFT in place on separate real and imaginary buffers of length `self.len()`.
+    pub(crate) fn forward(&self, re: &mut [f32], im: &mut [f32]) {
         let n = self.n;
+        debug_assert_eq!(re.len(), n);
+        debug_assert_eq!(im.len(), n);
         // Bit reversal.
         let bits = n.trailing_zeros();
         for i in 0..n {
             let j = i.reverse_bits() >> (usize::BITS - bits);
             if j > i {
-                self.re.swap(i, j);
-                self.im.swap(i, j);
+                re.swap(i, j);
+                im.swap(i, j);
             }
         }
         let mut len = 2;
@@ -104,16 +69,73 @@ impl Spectrum {
                 for k in 0..half {
                     let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
                     let (a, b) = (start + k, start + k + half);
-                    let tr = self.re[b] * wr - self.im[b] * wi;
-                    let ti = self.re[b] * wi + self.im[b] * wr;
-                    self.re[b] = self.re[a] - tr;
-                    self.im[b] = self.im[a] - ti;
-                    self.re[a] += tr;
-                    self.im[a] += ti;
+                    let tr = re[b] * wr - im[b] * wi;
+                    let ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
                 }
             }
             len *= 2;
         }
+    }
+}
+
+/// Reusable radix-2 FFT with a Hann window.
+#[derive(Debug, Clone)]
+pub struct Spectrum {
+    fft: Radix2Fft,
+    window: Vec<f32>,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+impl Spectrum {
+    /// An FFT of `n` points; `n` is rounded up to a power of two (minimum 16).
+    pub fn new(n: usize) -> Self {
+        let fft = Radix2Fft::new(n);
+        let n = fft.len();
+        let window = (0..n)
+            .map(|i| 0.5 - 0.5 * (TAU * i as f32 / n as f32).cos())
+            .collect();
+        Self {
+            fft,
+            window,
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+        }
+    }
+
+    /// Transform length in samples.
+    pub fn len(&self) -> usize {
+        self.fft.len()
+    }
+
+    /// Always false (the transform has at least 16 points).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Windowed power spectrum of the **last** `len()` samples (zero-padded at
+    /// the front if fewer are given). Fills `power[0..=n/2]`.
+    pub fn power(&mut self, samples: &[f32], power: &mut Vec<f32>) {
+        let n = self.fft.len();
+        let take = samples.len().min(n);
+        let src = &samples[samples.len() - take..];
+        let pad = n - take;
+        for i in 0..n {
+            let v = if i < pad { 0.0 } else { src[i - pad] };
+            self.re[i] = if v.is_finite() {
+                v * self.window[i]
+            } else {
+                0.0
+            };
+            self.im[i] = 0.0;
+        }
+        self.fft.forward(&mut self.re, &mut self.im);
+        power.clear();
+        power.extend((0..=n / 2).map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k]));
     }
 
     /// Singer's-formant ratio in dB for the last `len()` samples at `sample_rate`:
@@ -130,8 +152,10 @@ impl Spectrum {
             return None;
         }
         self.power(samples, scratch);
-        let bin =
-            |hz: f32| ((hz / sample_rate as f32 * self.n as f32).round() as usize).min(self.n / 2);
+        let bin = |hz: f32| {
+            ((hz / sample_rate as f32 * self.fft.len() as f32).round() as usize)
+                .min(self.fft.len() / 2)
+        };
         let sum = |lo: f32, hi: f32| -> f32 { scratch[bin(lo)..=bin(hi.min(nyq))].iter().sum() };
         let ring = sum(RING_LO_HZ, RING_HI_HZ.min(nyq));
         let total = sum(VOICE_BAND_HZ.0, VOICE_BAND_HZ.1);
