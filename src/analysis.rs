@@ -364,8 +364,15 @@ fn linear_fit(points: impl Iterator<Item = (f32, f32)>) -> (f32, f32) {
     (slope as f32, r as f32)
 }
 
+/// Longest pause in pitch detection, in seconds, that does not end a held note.
+/// About six frames at the tracker's ~94 frames per second.
+const RANGE_BRIDGE_SECS: f32 = 0.06;
+
 /// Tracks the lowest and highest pitch *held* for a minimum time, so momentary
 /// glitches (octave jumps, cracks) don't count toward the range.
+///
+/// A pause in detection of up to 60 ms does not end a held note, matching the
+/// held-note reader used by range training; a longer silence does.
 #[derive(Debug, Clone)]
 pub struct RangeTracker {
     hold_secs: f32,
@@ -404,12 +411,22 @@ impl RangeTracker {
     /// Feed one frame.
     pub fn push(&mut self, frame: &Frame) {
         let Some(hz) = frame.hz else {
-            self.run = None;
+            // A short dropout keeps the run; only a real silence ends it.
+            if self
+                .run
+                .as_ref()
+                .is_some_and(|run| frame.t - run.last_t > RANGE_BRIDGE_SECS)
+            {
+                self.run = None;
+            }
             return;
         };
         let m = hz_to_midi(hz);
         match &mut self.run {
-            Some(run) if (m - run.sum_midi / run.n as f32).abs() <= self.tolerance_semitones => {
+            Some(run)
+                if frame.t - run.last_t <= RANGE_BRIDGE_SECS
+                    && (m - run.sum_midi / run.n as f32).abs() <= self.tolerance_semitones =>
+            {
                 run.sum_midi += m;
                 run.n += 1;
                 run.last_t = frame.t;
@@ -613,6 +630,52 @@ mod tests {
         assert!((lo - 48.0).abs() < 0.01, "{lo}");
         assert!((hi - 67.0).abs() < 0.01, "{hi}");
         assert!((rt.span_semitones().unwrap() - 19.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn range_tracker_bridges_short_dropouts_but_not_silence() {
+        let hz = midi_to_hz(48.0);
+        let hop = 0.0107;
+        // A held C3 with one undetected frame every 20 frames (~0.2 s).
+        let mut rt = RangeTracker::default();
+        for i in 0..200 {
+            let dropped = i % 20 == 19;
+            rt.push(&frame(
+                i as f32 * hop,
+                if dropped { None } else { Some(hz) },
+            ));
+        }
+        let lo = hz_to_midi(rt.lowest_hz.expect("dropouts must not hide a held note"));
+        assert!((lo - 48.0).abs() < 0.01, "{lo}");
+
+        // Two 0.2 s pieces of C3 separated by 0.3 s of silence are not one hold.
+        let mut rt = RangeTracker::default();
+        let mut t = 0.0;
+        for voiced in [true, false, true] {
+            for _ in 0..if voiced { 19 } else { 28 } {
+                rt.push(&frame(t, voiced.then_some(hz)));
+                t += hop;
+            }
+        }
+        assert_eq!(rt.lowest_hz, None, "silence must still end a hold");
+
+        // A dropout does not join two different notes into one hold.
+        let mut rt = RangeTracker::default();
+        let mut t = 0.0;
+        for note in [48.0f32, 60.0] {
+            for _ in 0..45 {
+                rt.push(&frame(t, Some(midi_to_hz(note))));
+                t += hop;
+            }
+            rt.push(&frame(t, None));
+            t += hop;
+        }
+        let lo = hz_to_midi(rt.lowest_hz.unwrap());
+        let hi = hz_to_midi(rt.highest_hz.unwrap());
+        assert!(
+            (lo - 48.0).abs() < 0.01 && (hi - 60.0).abs() < 0.01,
+            "{lo} {hi}"
+        );
     }
 
     #[test]
