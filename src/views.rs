@@ -962,6 +962,21 @@ impl VocalForgeApp {
             user.voice_type.as_deref().unwrap_or("voice type not set"),
             user.name
         )));
+        if ui
+            .button("Copy results as CSV")
+            .on_hover_text("Every result, oldest first, ready to paste into a spreadsheet")
+            .clicked()
+            && let Some(db) = &self.db
+        {
+            match db.progress_csv(user.id) {
+                Ok(csv) => {
+                    let rows = csv.lines().count().saturating_sub(1);
+                    ui.ctx().copy_text(csv);
+                    self.status = Some(format!("Copied {rows} results as CSV"));
+                }
+                Err(e) => self.status = Some(format!("Could not export results: {e:#}")),
+            }
+        }
         ui.add_space(8.0);
         let totals = [
             (

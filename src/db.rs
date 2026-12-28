@@ -700,6 +700,57 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every result the singer sang, oldest first, as CSV for a spreadsheet.
+    ///
+    /// One row per result, after a header: `date` (UTC, as stored), `exercise`,
+    /// `completed` (`yes`/`no`), `score` (the result's `overall_score`, if
+    /// it has one), `lowest_note`, `highest_note`, `lowest_hz`, `highest_hz`,
+    /// `resonance`, and `metrics`, the full stored JSON. Empty fields are left
+    /// empty. Like the history view, the demo voice's results are left out.
+    /// Fields are quoted as RFC 4180 says, and lines end in CRLF.
+    pub fn progress_csv(&self, user_id: i64) -> Result<String> {
+        let mut st = self.conn.prepare(&format!(
+            "{RESULT_SELECT} JOIN sessions s ON s.id = r.session_id \
+             WHERE s.user_id = ?1 AND {SUNG} ORDER BY r.created_at, r.id"
+        ))?;
+        let mut out = String::from(
+            "date,exercise,completed,score,lowest_note,highest_note,lowest_hz,highest_hz,resonance,metrics\r\n",
+        );
+        let num = |v: Option<f64>| {
+            v.filter(|v| v.is_finite())
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let note = |hz: Option<f64>| midi_of(hz).map(crate::notes::midi_name).unwrap_or_default();
+        for r in st.query_map([user_id], result_from_row)? {
+            let r = r?;
+            let score = num(r
+                .metrics
+                .get("overall_score")
+                .and_then(serde_json::Value::as_f64));
+            let fields = [
+                r.created_at,
+                r.kind,
+                if r.completed { "yes" } else { "no" }.to_owned(),
+                score,
+                note(r.lowest_hz),
+                note(r.highest_hz),
+                num(r.lowest_hz),
+                num(r.highest_hz),
+                num(r.resonance_score),
+                r.metrics.to_string(),
+            ];
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                csv_field(&mut out, f);
+            }
+            out.push_str("\r\n");
+        }
+        Ok(out)
+    }
+
     /// Bests and completion counts for the history view. Demo-voice results, and
     /// sessions with nothing else in them, are left out.
     pub fn user_stats(&self, user_id: i64) -> Result<UserStats> {
@@ -852,6 +903,17 @@ fn result_from_row(r: &Row<'_>) -> rusqlite::Result<ExerciseResult> {
         metrics: serde_json::from_str(&metrics).unwrap_or(serde_json::Value::Null),
         created_at: r.get(8)?,
     })
+}
+
+/// Appends one CSV field, quoted when it holds a comma, quote or line break.
+fn csv_field(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        out.push_str(&field.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
 }
 
 fn clean_name(name: &str) -> Result<String> {
@@ -1534,6 +1596,79 @@ mod tests {
             metrics: json!({"overall_score": score}),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn progress_csv_lists_the_singers_own_sung_results_oldest_first() {
+        let db = db();
+        let a = alice(&db);
+        let other = db
+            .create_user(&UserInput {
+                name: "Zed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s = db.start_session(a.id).unwrap();
+        let first = db
+            .record_result(s.id, &result("humming", 50.0, true))
+            .unwrap();
+        db.set_result_age(first.id, 2).unwrap();
+        db.record_result(
+            s.id,
+            &NewResult {
+                kind: "sirens".into(),
+                lowest_hz: Some(220.0),
+                highest_hz: Some(440.0),
+                resonance_score: None,
+                completed: false,
+                metrics: serde_json::json!({"overall_score": 61.5, "note": "a \"quoted\" word"}),
+            },
+        )
+        .unwrap();
+        db.record_result(
+            s.id,
+            &NewResult {
+                kind: "demo".into(),
+                lowest_hz: None,
+                highest_hz: None,
+                resonance_score: None,
+                completed: true,
+                metrics: serde_json::json!({"overall_score": 99.0, "demo_input": true}),
+            },
+        )
+        .unwrap();
+        let so = db.start_session(other.id).unwrap();
+        db.record_result(so.id, &result("breathing", 11.0, true))
+            .unwrap();
+
+        let csv = db.progress_csv(a.id).unwrap();
+        let lines: Vec<&str> = csv.split("\r\n").collect();
+        assert_eq!(
+            lines[0],
+            "date,exercise,completed,score,lowest_note,highest_note,lowest_hz,highest_hz,resonance,metrics"
+        );
+        assert_eq!(
+            lines.len(),
+            4,
+            "header, two sung results, final empty: {csv}"
+        );
+        assert_eq!(lines[3], "");
+        assert!(lines[1].split(',').nth(1) == Some("humming"), "{csv}");
+        assert!(lines[1].contains(",yes,50,"), "{csv}");
+        let sirens = lines[2];
+        assert!(
+            sirens.contains(",sirens,no,61.5,A3,A4,220,440,,"),
+            "{sirens}"
+        );
+        assert!(
+            sirens.ends_with(r#","{""note"":""a \""quoted\"" word"",""overall_score"":61.5}""#),
+            "{sirens}"
+        );
+        assert!(!csv.contains("demo"), "{csv}");
+        assert!(!csv.contains("breathing"), "{csv}");
+
+        let empty = db.progress_csv(other.id + 100).unwrap();
+        assert_eq!(empty.lines().count(), 1);
     }
 
     #[test]
