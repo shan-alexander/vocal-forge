@@ -729,8 +729,25 @@ impl VocalForgeApp {
         let samples = std::mem::take(&mut self.scratch);
         let frames = self.tracker.as_mut().expect("set above").push(&samples);
         self.scratch = samples;
-        for f in frames {
+        // Timed attempts start and stop on the audio clock. Advance them after
+        // each frame so a slow UI frame neither drops the beginning of an attempt
+        // nor records audio from after its end. Pitch match and range training
+        // start reference tones in real time, so they still tick once per pump.
+        let per_frame = matches!(
+            self.screen,
+            Screen::Exercise(
+                ExerciseKind::Crescendo
+                    | ExerciseKind::Humming
+                    | ExerciseKind::LipTrill
+                    | ExerciseKind::Breathing
+            ) | Screen::Settings
+        );
+        let last = frames.len().saturating_sub(1);
+        for (i, f) in frames.into_iter().enumerate() {
             self.ingest(f);
+            if per_frame && i < last {
+                self.tick(f.t);
+            }
         }
         if let Some(now) = self.latest.map(|f| f.t) {
             self.trim_trace(now);
@@ -1972,6 +1989,191 @@ mod tests {
         assert_eq!(d.done_today, ["humming"]);
         assert_eq!(d.streaks.current, 1);
         assert!(d.best["humming"] > 80.0);
+    }
+
+    #[derive(Clone, Default)]
+    struct QueuedInput(std::rc::Rc<std::cell::RefCell<Vec<f32>>>);
+
+    impl InputSource for QueuedInput {
+        fn drain_into(&self, out: &mut Vec<f32>) {
+            out.append(&mut self.0.borrow_mut());
+        }
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn label(&self) -> String {
+            "queued test input".into()
+        }
+    }
+
+    /// Run one timed attempt through the real audio pump, delivering the same
+    /// synthetic audio in batches of the given number of samples.
+    fn run_batched(screen: Screen, batch: usize) -> VocalForgeApp {
+        const SR: usize = 16_000;
+        let mut app = app_with_user();
+        let input = QueuedInput::default();
+        app.input = Some(Box::new(input.clone()));
+        app.set_screen(screen);
+        let pump = |app: &mut VocalForgeApp, samples: &[f32]| {
+            input.0.borrow_mut().extend_from_slice(samples);
+            app.pump_audio();
+        };
+        let prime = SR / 5;
+        pump(&mut app, &vec![0.0; prime]);
+        let (start, secs, hz) = match screen {
+            Screen::Exercise(ExerciseKind::Humming) => {
+                app.hum.secs = 3.0;
+                app.start_hum();
+                (
+                    app.hum.att.t_start,
+                    app.hum.secs,
+                    midi_to_hz(app.hum.target_midi as f32),
+                )
+            }
+            Screen::Exercise(ExerciseKind::Crescendo) => {
+                app.crescendo.secs = 3.0;
+                app.start_crescendo();
+                (
+                    app.crescendo.att.t_start,
+                    app.crescendo.secs,
+                    midi_to_hz(app.crescendo.target_midi as f32),
+                )
+            }
+            Screen::Exercise(ExerciseKind::LipTrill) => {
+                app.start_trill();
+                (
+                    app.trill.att.t_start,
+                    CONTOURS[app.trill.contour].secs,
+                    midi_to_hz(app.trill.start_midi as f32),
+                )
+            }
+            Screen::Exercise(ExerciseKind::Breathing) => {
+                app.breath.plan = BreathingPlan {
+                    inhale_secs: 0.5,
+                    hold_secs: 0.0,
+                    exhale_secs: 1.5,
+                    cycles: 1,
+                };
+                app.start_breathing();
+                (app.breath.att.t_start, app.breath.plan.total_secs(), 220.0)
+            }
+            Screen::Settings => {
+                app.start_calibration();
+                (app.calib.att.t_start, CALIB_SECS, 220.0)
+            }
+            _ => unreachable!(),
+        };
+        let total = ((start + secs + 0.8) * SR as f32) as usize - prime;
+        let mut phase = 0.0f32;
+        let audio: Vec<f32> = (0..total)
+            .map(|i| {
+                let rel = (prime + i) as f32 / SR as f32 - start;
+                let inside = (0.0..secs).contains(&rel);
+                // On target while the attempt runs; a wrong, loud note outside it.
+                let (f, amp) = if screen == Screen::Settings {
+                    if inside { (hz, 0.001) } else { (hz, 0.3) }
+                } else if inside {
+                    let f = if screen == Screen::Exercise(ExerciseKind::LipTrill) {
+                        CONTOURS[0].hz_at(hz, rel / secs)
+                    } else {
+                        hz
+                    };
+                    (f, 0.05 + 0.2 * rel / secs)
+                } else {
+                    (hz * 1.5, 0.4)
+                };
+                phase = (phase + f / SR as f32).fract();
+                amp * (std::f32::consts::TAU * phase).sin()
+            })
+            .collect();
+        for chunk in audio.chunks(batch) {
+            pump(&mut app, chunk);
+        }
+        app
+    }
+
+    #[test]
+    fn timed_attempts_record_the_same_audio_however_it_is_batched() {
+        for screen in [
+            Screen::Exercise(ExerciseKind::Humming),
+            Screen::Exercise(ExerciseKind::Crescendo),
+            Screen::Exercise(ExerciseKind::LipTrill),
+            Screen::Exercise(ExerciseKind::Breathing),
+            Screen::Settings,
+        ] {
+            let recorded = |app: &VocalForgeApp| -> (Vec<Frame>, Phase, f32, f32) {
+                let (frames, att, secs) = match screen {
+                    Screen::Exercise(ExerciseKind::Humming) => {
+                        (app.hum.frames.clone(), &app.hum.att, app.hum.secs)
+                    }
+                    Screen::Exercise(ExerciseKind::Crescendo) => (
+                        app.crescendo.frames.clone(),
+                        &app.crescendo.att,
+                        app.crescendo.secs,
+                    ),
+                    Screen::Exercise(ExerciseKind::LipTrill) => {
+                        (app.trill.frames.clone(), &app.trill.att, CONTOURS[0].secs)
+                    }
+                    Screen::Exercise(ExerciseKind::Breathing) => (
+                        app.breath.exhales.concat(),
+                        &app.breath.att,
+                        app.breath.plan.total_secs(),
+                    ),
+                    Screen::Settings => (app.calib.frames.clone(), &app.calib.att, CALIB_SECS),
+                    _ => unreachable!(),
+                };
+                (frames, att.phase, att.t_start, secs)
+            };
+            let saved = |app: &VocalForgeApp| {
+                let db = app.db.as_ref().unwrap();
+                db.recent_results(app.current_user.unwrap(), 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.completed, r.metrics))
+                    .collect::<Vec<_>>()
+            };
+            // One hop at 16 kHz is 170 samples.
+            let reference = run_batched(screen, 170);
+            let (expected, phase, start, secs) = recorded(&reference);
+            assert_eq!(phase, Phase::Done, "{screen:?}");
+            assert!(!expected.is_empty(), "{screen:?}");
+            for f in &expected {
+                let rel = if screen == Screen::Exercise(ExerciseKind::LipTrill) {
+                    f.t
+                } else {
+                    f.t - start
+                };
+                assert!(rel >= 0.0 && rel < secs + 0.02, "{screen:?}: {rel}");
+            }
+            if screen == Screen::Settings {
+                assert!(reference.calib.result.is_some());
+            } else {
+                assert_eq!(saved(&reference).len(), 1, "{screen:?}");
+            }
+            for batch in [511, 9_600] {
+                let app = run_batched(screen, batch);
+                let (actual, phase, _, _) = recorded(&app);
+                assert_eq!(phase, Phase::Done, "{screen:?}, batch {batch}");
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "{screen:?}, batch {batch}: recorded frame count"
+                );
+                let diff = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(
+                    diff,
+                    None,
+                    "{screen:?}, batch {batch}: first differing frame (actual {:?}, expected {:?})",
+                    diff.map(|i| actual[i]),
+                    diff.map(|i| expected[i])
+                );
+                assert_eq!(saved(&app), saved(&reference), "{screen:?}, batch {batch}");
+                assert_eq!(
+                    app.calib.result, reference.calib.result,
+                    "{screen:?}, batch {batch}"
+                );
+            }
+        }
     }
 
     #[test]
