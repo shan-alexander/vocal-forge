@@ -189,9 +189,65 @@ pub fn resolve_db_path(override_path: Option<std::ffi::OsString>) -> Result<Path
 /// The SQLite database: profiles, sessions, results, settings and progress queries.
 pub struct Db {
     conn: Connection,
+    /// Fixed UTC time for testing progress queries across days; `None` uses the real clock.
+    #[cfg(test)]
+    test_now: std::cell::RefCell<Option<String>>,
+}
+
+/// The singer's local calendar clock, read in one query so the day, hour and
+/// weekday always agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalDateTime {
+    /// Local calendar day number, the same numbering as [`Db::practice_days`].
+    pub(crate) day: i64,
+    pub(crate) hour: u32,
+    pub(crate) weekday: u32,
 }
 
 impl Db {
+    /// Current UTC time override; only unit tests substitute a fixed time.
+    #[inline]
+    fn progress_now(&self) -> Option<String> {
+        #[cfg(test)]
+        {
+            self.test_now.borrow().clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    /// Set the test clock to a local time, given as days after 2026-12-29 and a
+    /// time of day. Returns the corresponding UTC timestamp.
+    #[cfg(test)]
+    pub(crate) fn set_test_local_time(&self, days: u32, hour: u32, minute: u32) -> String {
+        let utc: String = self
+            .conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-29 00:00:00', ?1, ?2, 'utc')",
+                rusqlite::params![
+                    format!("+{days} days"),
+                    format!("+{} minutes", hour * 60 + minute)
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        *self.test_now.borrow_mut() = Some(utc.clone());
+        utc
+    }
+
+    /// Move a result to a fixed UTC timestamp.
+    #[cfg(test)]
+    pub(crate) fn set_test_result_time(&self, result_id: i64, utc: &str) {
+        self.conn
+            .execute(
+                "UPDATE exercise_results SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![utc, result_id],
+            )
+            .unwrap();
+    }
+
     /// Open (creating if needed) the database at `path` and migrate it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -217,7 +273,11 @@ impl Db {
         if !on {
             bail!("this SQLite build does not enforce foreign keys");
         }
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            #[cfg(test)]
+            test_now: std::cell::RefCell::new(None),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -364,11 +424,7 @@ impl Db {
     /// one exercise, oldest first, plus today's day number. Uses SQLite's
     /// `localtime`, so "today" matches the singer's clock, not UTC.
     pub fn practice_days(&self, user_id: i64) -> Result<(Vec<i64>, i64)> {
-        let today: i64 = self.conn.query_row(
-            "SELECT CAST(julianday(date('now', 'localtime')) AS INTEGER)",
-            [],
-            |r| r.get(0),
-        )?;
+        let today = self.local_datetime()?.day;
         let mut st = self.conn.prepare(&format!(
             "SELECT DISTINCT CAST(julianday(date(r.created_at, 'localtime')) AS INTEGER) AS d \
              FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
@@ -413,10 +469,10 @@ impl Db {
         let mut st = self.conn.prepare(&format!(
             "SELECT DISTINCT r.kind FROM exercise_results r JOIN sessions s ON s.id = r.session_id \
              WHERE s.user_id = ?1 AND {SUNG} AND r.completed = 1 \
-               AND date(r.created_at, 'localtime') = date('now', 'localtime')"
+               AND date(r.created_at, 'localtime') = date(COALESCE(?2, 'now'), 'localtime')"
         ))?;
         Ok(st
-            .query_map([user_id], |r| r.get(0))?
+            .query_map(params![user_id, self.progress_now()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -439,12 +495,25 @@ impl Db {
 
     /// The singer's local clock: `(hour 0–23, weekday 0–6 with 0 = Monday)`.
     pub fn local_clock(&self) -> Result<(u32, u32)> {
-        Ok(self.conn.query_row(
-            "SELECT CAST(strftime('%H', 'now', 'localtime') AS INTEGER), \
-                    (CAST(strftime('%w', 'now', 'localtime') AS INTEGER) + 6) % 7",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+        let clock = self.local_datetime()?;
+        Ok((clock.hour, clock.weekday))
+    }
+
+    /// Local day and clock from one cached statement. The progress screens read
+    /// this on every frame, so it returns only numbers and reuses the statement.
+    pub(crate) fn local_datetime(&self) -> Result<LocalDateTime> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT CAST(julianday(date(COALESCE(?1, 'now'), 'localtime')) AS INTEGER), \
+                    CAST(strftime('%H', COALESCE(?1, 'now'), 'localtime') AS INTEGER), \
+                    (CAST(strftime('%w', COALESCE(?1, 'now'), 'localtime') AS INTEGER) + 6) % 7",
+        )?;
+        Ok(st.query_row([self.progress_now()], |r| {
+            Ok(LocalDateTime {
+                day: r.get(0)?,
+                hour: r.get(1)?,
+                weekday: r.get(2)?,
+            })
+        })?)
     }
 
     /// Best overall score per exercise kind for a user (kinds with no scored result are absent).
