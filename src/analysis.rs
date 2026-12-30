@@ -264,11 +264,7 @@ pub fn analyze_crescendo(
         return None;
     }
     let duration = frames.last()?.t - frames.first()?.t;
-    let hop = if frames.len() > 1 {
-        duration / (frames.len() - 1) as f32
-    } else {
-        0.0
-    };
+    let hop = frame_hop(frames);
     let voiced_secs = voiced.len() as f32 * hop;
 
     let mut hzs: Vec<f32> = voiced.iter().map(|v| v.1).collect();
@@ -329,6 +325,40 @@ pub fn analyze_crescendo(
         overall_score: overall,
         completed,
     })
+}
+
+/// Seconds per frame, estimated from consecutive timestamps without allocating.
+///
+/// [`Tracker`] emits frames at a fixed interval but skips ahead when more than a
+/// second of audio is queued. Those long intervals are gaps, not longer frames,
+/// so only the usual intervals are averaged. Uniform recordings (and recordings
+/// too short to distinguish a gap) keep the average from the first frame to the last.
+pub(crate) fn frame_hop(frames: &[Frame]) -> f32 {
+    let [first, .., last] = frames else {
+        return 0.0;
+    };
+    let average = (last.t - first.t) / (frames.len() - 1) as f32;
+    let intervals = || frames.windows(2).map(|w| w[1].t - w[0].t);
+    let (mut shortest, mut longest) = (f32::INFINITY, 0.0f32);
+    for d in intervals() {
+        if d.is_finite() && d > 0.0 {
+            shortest = shortest.min(d);
+            longest = longest.max(d);
+        }
+    }
+    // A single missing frame doubles the interval between its neighbours.
+    let limit = shortest * 1.5;
+    if !shortest.is_finite() || longest <= limit {
+        return average;
+    }
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for d in intervals() {
+        if d.is_finite() && d > 0.0 && d <= limit {
+            sum += f64::from(d);
+            count += 1;
+        }
+    }
+    (sum / count as f64) as f32
 }
 
 /// Value at fraction `q` (0..=1) of an ascending-sorted, non-empty slice.
