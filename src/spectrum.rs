@@ -119,15 +119,30 @@ impl Spectrum {
 
     /// Windowed power spectrum of the **last** `len()` samples (zero-padded at
     /// the front if fewer are given). Fills `power[0..=n/2]`.
+    ///
+    /// The mean of the finite samples (a DC offset, common with cheap
+    /// microphones and interfaces) is subtracted first, so it does not leak
+    /// through the window into the lowest bins. At high sample rates those
+    /// bins fall inside the voice band: at 384 kHz with 4096 points, bin 1 is
+    /// 93.75 Hz. Non-finite samples count as zero, as before.
     pub fn power(&mut self, samples: &[f32], power: &mut Vec<f32>) {
         let n = self.fft.len();
         let take = samples.len().min(n);
         let src = &samples[samples.len() - take..];
         let pad = n - take;
+        let (sum, count) = src
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold((0.0f64, 0usize), |(s, c), &v| (s + f64::from(v), c + 1));
+        let dc = if count == 0 {
+            0.0
+        } else {
+            (sum / count as f64) as f32
+        };
         for i in 0..n {
             let v = if i < pad { 0.0 } else { src[i - pad] };
-            self.re[i] = if v.is_finite() {
-                v * self.window[i]
+            self.re[i] = if v.is_finite() && i >= pad {
+                (v - dc) * self.window[i]
             } else {
                 0.0
             };
@@ -284,6 +299,42 @@ mod tests {
             sp.ring_db(&tone(220.0, 4000, 4096, 0.4), 4000, &mut scratch)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dc_offset_does_not_change_the_ring_ratio() {
+        // A 220 Hz note plus a 3 kHz partial, with and without a DC offset.
+        // Before the offset was removed, at 384 kHz (93.75 Hz bins, so bin 1
+        // is inside the 80 Hz–8 kHz band) a 0.5 offset moved the ratio by
+        // about 12 dB; at 48 kHz the offset only reached bins below 80 Hz.
+        for sr in [48_000, 96_000, 192_000, 384_000] {
+            let mut sp = Spectrum::new(4096);
+            let mut scratch = Vec::new();
+            let note: Vec<f32> = tone(220.0, sr, 4096, 0.4)
+                .iter()
+                .zip(tone(3000.0, sr, 4096, 0.1))
+                .map(|(a, b)| a + b)
+                .collect();
+            let clean = sp.ring_db(&note, sr, &mut scratch).unwrap();
+            for offset in [0.1, 0.5, -0.3] {
+                let shifted: Vec<f32> = note.iter().map(|v| v + offset).collect();
+                let r = sp.ring_db(&shifted, sr, &mut scratch).unwrap();
+                assert!(
+                    (r - clean).abs() < 0.1,
+                    "{sr} Hz, offset {offset}: {r} dB vs {clean} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_constant_signal_has_no_energy() {
+        let mut sp = Spectrum::new(1024);
+        let mut p = Vec::new();
+        sp.power(&[0.25; 1024], &mut p);
+        assert!(p.iter().all(|v| *v < 1e-9), "{:?}", &p[..4]);
+        let mut scratch = Vec::new();
+        assert!(sp.ring_db(&[0.25; 4096], 48_000, &mut scratch).is_none());
     }
 
     #[test]
