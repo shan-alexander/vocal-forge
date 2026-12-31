@@ -221,6 +221,8 @@ pub(crate) struct HomeData {
     pub best: HashMap<String, f64>,
     pub spark: HashMap<String, Vec<f64>>,
     pub range: (Option<f64>, Option<f64>),
+    /// Local day the numbers were loaded for; changing it invalidates the cache.
+    loaded_day: Option<i64>,
 }
 
 /// The Vocal Forge application: owns the database handle, the audio devices and every exercise's state, and draws the UI.
@@ -553,20 +555,43 @@ impl VocalForgeApp {
         }
     }
 
-    /// Home-screen numbers for the active singer (loaded on demand, cached).
+    /// Home-screen numbers for the active singer: loaded on demand and cached
+    /// until progress changes or the singer's local day or hour changes.
     pub(crate) fn home_data(&mut self) -> Option<HomeData> {
         let uid = self.current_user?;
+        let Some(db) = self.db.as_ref() else {
+            return self
+                .home
+                .as_ref()
+                .filter(|(id, _)| *id == uid)
+                .map(|(_, d)| d.clone());
+        };
+        let clock = db.local_datetime();
         if let Some((id, d)) = &self.home
             && *id == uid
         {
-            return Some(d.clone());
+            match &clock {
+                Ok(c) if d.loaded_day == Some(c.day) && d.hour == c.hour => {
+                    return Some(d.clone());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // Keep showing the last numbers; the next frame tries the clock again.
+                    let message = format!("Clock query failed: {e:#}");
+                    let cached = d.clone();
+                    if self.status.as_deref() != Some(message.as_str()) {
+                        self.status = Some(message);
+                    }
+                    return Some(cached);
+                }
+            }
         }
-        let db = self.db.as_ref()?;
         let mut d = HomeData::default();
-        match db.local_clock() {
-            Ok((h, wd)) => {
-                d.hour = h;
-                d.weekday = wd;
+        match clock {
+            Ok(c) => {
+                d.loaded_day = Some(c.day);
+                d.hour = c.hour;
+                d.weekday = c.weekday;
             }
             Err(e) => self.status = Some(format!("Clock query failed: {e:#}")),
         }
@@ -1679,6 +1704,9 @@ impl VocalForgeApp {
             );
         if animating {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.screen == Screen::History && self.current_user.is_some() {
+            // Progress also shows day-dependent streaks; refresh it while idle.
+            ctx.request_repaint_after(Duration::from_secs(30));
         }
     }
 
@@ -1880,6 +1908,95 @@ mod tests {
             t += 0.01;
         }
         t
+    }
+
+    #[test]
+    fn home_data_refreshes_when_the_local_day_or_hour_changes() {
+        let mut app = app_with_user();
+        let uid = app.current_user.unwrap();
+        // Set a fixed local calendar time, independent of the machine's time zone.
+        let set_local = |app: &VocalForgeApp, day: u32, hour: u32, minute: u32| {
+            app.db
+                .as_ref()
+                .unwrap()
+                .set_test_local_time(day, hour, minute)
+        };
+        let evening = set_local(&app, 0, 23, 50);
+        {
+            let db = app.db.as_ref().unwrap();
+            let sid = db.start_session(uid).unwrap().id;
+            let r = db
+                .record_result(
+                    sid,
+                    &NewResult {
+                        kind: "humming".into(),
+                        completed: true,
+                        metrics: json!({ "overall_score": 80.0 }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            db.set_test_result_time(r.id, &evening);
+        }
+
+        let before = app.home_data().unwrap();
+        assert_eq!(before.hour, 23);
+        assert_eq!(before.weekday, 1);
+        assert_eq!(greeting(before.hour), "Good evening");
+        assert_eq!(before.done_today, ["humming"]);
+        assert_eq!(before.week, [0, 0, 0, 0, 0, 0, 1]);
+        assert!(before.streaks.done_today);
+
+        // Within the same hour the cache is reused. Mark it to tell a hit from a reload.
+        app.home
+            .as_mut()
+            .unwrap()
+            .1
+            .done_today
+            .push("cached marker".into());
+        set_local(&app, 0, 23, 59);
+        assert_eq!(
+            app.home_data().unwrap().done_today,
+            ["humming", "cached marker"]
+        );
+
+        // Local midnight: a new day clears the daily checklist without a save.
+        set_local(&app, 1, 0, 0);
+        let midnight = app.home_data().unwrap();
+        assert_eq!(midnight.hour, 0);
+        assert_eq!(midnight.weekday, 2);
+        assert_eq!(greeting(midnight.hour), "Still up");
+        assert!(midnight.done_today.is_empty());
+        assert_eq!(midnight.week, [0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(midnight.streaks.current, 1);
+        assert!(!midnight.streaks.done_today);
+        assert_eq!(midnight.best["humming"], 80.0);
+
+        // A new hour on the same day updates the greeting.
+        set_local(&app, 1, 5, 0);
+        let morning = app.home_data().unwrap();
+        assert_eq!(morning.weekday, 2);
+        assert_eq!(greeting(morning.hour), "Good morning");
+        assert!(morning.done_today.is_empty());
+        assert_eq!(morning.streaks.current, 1);
+
+        set_local(&app, 2, 5, 0);
+        let expired = app.home_data().unwrap();
+        assert_eq!(expired.streaks.current, 0);
+        assert_eq!(expired.streaks.best, 1);
+
+        // Exactly one week later the hour and weekday match, but the day does not.
+        set_local(&app, 0, 23, 50);
+        assert_eq!(app.home_data().unwrap().done_today, ["humming"]);
+        set_local(&app, 7, 23, 50);
+        let week_later = app.home_data().unwrap();
+        assert_eq!((week_later.hour, week_later.weekday), (23, 1));
+        assert!(week_later.done_today.is_empty());
+        assert_eq!(week_later.week, [0; 7]);
+
+        // Changing the clock back to the original evening restores that day's data.
+        set_local(&app, 0, 23, 50);
+        assert_eq!(app.home_data().unwrap().done_today, ["humming"]);
     }
 
     #[test]
