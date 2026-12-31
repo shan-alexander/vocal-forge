@@ -103,10 +103,10 @@ pub fn read_note(
     };
     // Longest run of in-tune frames; a short gap with no pitch does not end it,
     // a different pitch does.
-    let hop = match frames {
-        [a, .., z] => (z.t - a.t) / (frames.len() - 1) as f32,
-        _ => return NoteReading::default(),
-    };
+    if frames.len() < 2 {
+        return NoteReading::default();
+    }
+    let hop = crate::analysis::frame_hop(frames);
     let (mut best, mut best_secs) = (0..0, 0.0f32);
     let mut run: Option<(usize, usize)> = None;
     for (i, f) in frames.iter().enumerate() {
@@ -288,5 +288,36 @@ mod tests {
             .collect();
         assert!(read_note(&frames, 45, 1.5, None).held_secs > 1.8);
         assert_eq!(read_note(&[], 45, 1.5, None), NoteReading::default());
+    }
+
+    #[test]
+    fn skipped_audio_does_not_join_or_lengthen_held_notes() {
+        let block = |from: usize, to: usize| {
+            (from..to).map(|i| Frame::voiced(i as f32 * 0.01, 110.0, -20.0))
+        };
+        // Two brief fragments more than a second apart are not a held note.
+        let fragments: Vec<Frame> = block(0, 2).chain(block(120, 122)).collect();
+        let r = read_note(&fragments, 45, 1.5, None);
+        assert!(!r.touched(), "{r:?}");
+        assert!((r.held_secs - 0.02).abs() < 1e-4, "{r:?}");
+
+        // Half a second, a long gap, then 0.8 s: neither side is a full hold.
+        let split: Vec<Frame> = block(0, 50)
+            .chain(block(170, 250))
+            .chain((250..260).map(|i| Frame::unvoiced(i as f32 * 0.01, -90.0)))
+            .collect();
+        let r = read_note(&split, 45, 1.5, None);
+        assert!((r.held_secs - 0.8).abs() < 1e-3, "{r:?}");
+        assert!(!r.good(), "{r:?}");
+
+        // A full hold after a gap is still measured correctly, and short
+        // detection dropouts inside it are still bridged.
+        let mut full: Vec<Frame> = block(0, 20).chain(block(170, 340)).collect();
+        for f in &mut full[80..83] {
+            f.hz = None;
+        }
+        let r = read_note(&full, 45, 1.5, None);
+        assert!((r.held_secs - 1.7).abs() < 1e-3, "{r:?}");
+        assert!(r.good(), "{r:?}");
     }
 }

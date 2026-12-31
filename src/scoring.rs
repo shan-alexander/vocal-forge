@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{Frame, percentile_sorted};
+use crate::analysis::{Frame, frame_hop as hop_of, percentile_sorted};
 use crate::notes::{cents_between, hz_to_midi, midi_to_hz};
 
 /// Loudness gate (dBFS) used when a singer hasn't calibrated their microphone.
@@ -41,14 +41,6 @@ fn std_dev(v: &[f32]) -> f32 {
     }
     let m = mean(v);
     (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
-}
-
-/// Seconds per frame, estimated from the frame timestamps.
-fn hop_of(frames: &[Frame]) -> f32 {
-    match (frames.first(), frames.last()) {
-        (Some(a), Some(b)) if frames.len() > 1 => (b.t - a.t) / (frames.len() - 1) as f32,
-        _ => 0.0,
-    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -1223,5 +1215,94 @@ mod tests {
         assert!(o.hit);
         assert!(o.mean_abs_cents < 1.0, "{}", o.mean_abs_cents);
         assert!(round_points(&o) > 85.0, "{}", round_points(&o));
+    }
+
+    #[test]
+    fn trill_coverage_does_not_count_audio_the_tracker_skipped() {
+        use crate::analysis::Tracker;
+
+        let sr = 48_000usize;
+        let c = &CONTOURS[0];
+        // A singer holds A3 for the first 3.8 s; the rest is silence.
+        let wave: Vec<f32> = (0..sr * 8)
+            .map(|i| {
+                if i < sr * 19 / 5 {
+                    0.2 * (std::f32::consts::TAU * 220.0 * i as f32 / sr as f32).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let mut tracker = Tracker::new(sr as u32);
+        let mut continuous = Vec::new();
+        for chunk in wave.chunks(480) {
+            continuous.extend(tracker.push(chunk));
+        }
+
+        // The same audio, but more than 3 s of it reaches the tracker at once: it skips
+        // the oldest audio to catch up and leaves a gap in the timestamps.
+        let mut tracker = Tracker::new(sr as u32);
+        let mut skipped = Vec::new();
+        for chunk in wave[..sr * 19 / 5].chunks(480) {
+            skipped.extend(tracker.push(chunk));
+        }
+        skipped.extend(tracker.push(&wave[sr * 19 / 5..sr * 7]));
+        for chunk in wave[sr * 7..].chunks(480) {
+            skipped.extend(tracker.push(chunk));
+        }
+        assert!(
+            skipped.windows(2).any(|w| w[1].t - w[0].t > 1.0),
+            "the tracker should have skipped audio"
+        );
+
+        let a = analyze_trill(&continuous, 220.0, c, 8.0).unwrap();
+        let b = analyze_trill(&skipped, 220.0, c, 8.0).unwrap();
+        assert!(!a.completed && a.voiced_ratio < 0.5, "{a:?}");
+        assert!(
+            (a.voiced_ratio - b.voiced_ratio).abs() < 0.02,
+            "continuous {a:?}, skipped {b:?}"
+        );
+        assert!(!b.completed, "{b:?}");
+
+        let hold_a = pitch_hold(&continuous, 220.0, false).unwrap();
+        let hold_b = pitch_hold(&skipped, 220.0, false).unwrap();
+        assert!(
+            (hold_a.voiced_secs - hold_b.voiced_secs).abs() < 0.1,
+            "continuous {hold_a:?}, skipped {hold_b:?}"
+        );
+    }
+
+    #[test]
+    fn frame_interval_ignores_gaps_and_keeps_uniform_timing() {
+        let uniform: Vec<Frame> = (0..100)
+            .map(|i| Frame::voiced(i as f32 * HOP, 220.0, -20.0))
+            .collect();
+        let average = (uniform[99].t - uniform[0].t) / 99.0;
+        assert_eq!(hop_of(&uniform), average);
+
+        let gaps: Vec<Frame> = uniform
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !(10..40).contains(i) && !(60..90).contains(i))
+            .map(|(_, f)| *f)
+            .collect();
+        assert!(near(hop_of(&gaps), HOP, 1e-5));
+        assert_eq!(hop_of(&[]), 0.0);
+        assert_eq!(hop_of(&uniform[..1]), 0.0);
+        // Two frames alone give no way to tell a gap from the usual interval.
+        let two = [uniform[0], uniform[5]];
+        assert_eq!(hop_of(&two), uniform[5].t - uniform[0].t);
+
+        let c = &CONTOURS[0];
+        let full = glide(220.0, c, 8.0, 0.0, 0.0);
+        let partial: Vec<Frame> = full
+            .iter()
+            .copied()
+            .filter(|f| f.t < 4.0 || f.t >= 6.0)
+            .collect();
+        let r = analyze_trill(&partial, 220.0, c, 8.0).unwrap();
+        assert!(near(r.voiced_ratio, 0.75, 0.01), "{r:?}");
+        assert!(r.coverage_score < 100.0, "{r:?}");
     }
 }

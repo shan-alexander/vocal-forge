@@ -923,4 +923,28 @@ mod tests {
         let s = Session::new(get("range_slide_down_hum"), History::default(), Some(55)).unwrap();
         assert_eq!(s.edges(), (49, 61));
     }
+
+    #[test]
+    fn range_rounds_do_not_credit_skipped_audio() {
+        for e in EXERCISES.iter().filter(|e| !e.direction.is_control()) {
+            let session = Session::new(e, measured(45, 64), None).unwrap();
+            let full = sing(&session, 0);
+            // Only the first 0.3 s of each second reached the scorer.
+            let kept: Vec<Frame> = full
+                .iter()
+                .copied()
+                .filter(|f| {
+                    let m = (f.t * 100.0).round() as usize;
+                    m % 100 < 30
+                })
+                .collect();
+            let before = read_round(&session, &full, None);
+            let after = read_round(&session, &kept, None);
+            assert!(before.clean, "{}: {before:?}", e.id);
+            let g = after.glide.as_ref().expect("enough frames");
+            assert!((g.voiced_ratio - 0.3).abs() < 0.02, "{}: {after:?}", e.id);
+            assert!(!after.clean, "{}: {after:?}", e.id);
+            assert_eq!(after.good(e.sound), Ends::default(), "{}: {after:?}", e.id);
+        }
+    }
 }
