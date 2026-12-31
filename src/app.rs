@@ -756,21 +756,13 @@ impl VocalForgeApp {
         self.scratch = samples;
         // Timed attempts start and stop on the audio clock. Advance them after
         // each frame so a slow UI frame neither drops the beginning of an attempt
-        // nor records audio from after its end. Pitch match and range training
-        // start reference tones in real time, so they still tick once per pump.
-        let per_frame = matches!(
-            self.screen,
-            Screen::Exercise(
-                ExerciseKind::Crescendo
-                    | ExerciseKind::Humming
-                    | ExerciseKind::LipTrill
-                    | ExerciseKind::Breathing
-            ) | Screen::Settings
-        );
+        // nor records audio from after its end. Transitions that start a new
+        // reference tone (pitch match CountIn/Pause, range training Rest) still
+        // wait for the final tick of the pump so the tone plays in real time.
         let last = frames.len().saturating_sub(1);
         for (i, f) in frames.into_iter().enumerate() {
             self.ingest(f);
-            if per_frame && i < last {
+            if i < last && self.tick_per_frame() {
                 self.tick(f.t);
             }
         }
@@ -778,6 +770,29 @@ impl VocalForgeApp {
             self.trim_trace(now);
             self.tick(now);
             self.drive_demo(now);
+        }
+    }
+
+    /// Whether the current screen is inside an audio-clocked recording window
+    /// that should advance after each frame rather than once per UI pump.
+    fn tick_per_frame(&self) -> bool {
+        match self.screen {
+            Screen::Exercise(
+                ExerciseKind::Crescendo
+                | ExerciseKind::Humming
+                | ExerciseKind::LipTrill
+                | ExerciseKind::Breathing,
+            )
+            | Screen::Settings => true,
+            Screen::Exercise(ExerciseKind::PitchMatch) => {
+                self.matching.att.phase == Phase::Running
+                    && matches!(self.matching.step, MatchStep::Listen | MatchStep::Sing)
+            }
+            Screen::Range => matches!(
+                self.range_training.step,
+                crate::ui_range::RangeStep::Cue | crate::ui_range::RangeStep::Sing
+            ),
+            _ => false,
         }
     }
 
@@ -2290,6 +2305,182 @@ mod tests {
                     "{screen:?}, batch {batch}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pitch_match_round_records_the_same_outcome_however_audio_is_batched() {
+        const SR: usize = 16_000;
+        let run_round = |batch: usize, sing_after_deadline: bool| -> VocalForgeApp {
+            let mut app = app_with_user();
+            let input = QueuedInput::default();
+            app.input = Some(Box::new(input.clone()));
+            app.set_screen(Screen::Exercise(ExerciseKind::PitchMatch));
+            let pump = |app: &mut VocalForgeApp, samples: &[f32]| {
+                input.0.borrow_mut().extend_from_slice(samples);
+                app.pump_audio();
+            };
+            // Prime the audio clock and start a 2-round game.
+            pump(&mut app, &vec![0.0; SR / 5]);
+            app.matching.rounds = 2;
+            app.start_match();
+            // Advance past CountIn in one pump so begin_round() starts the cue tone.
+            pump(&mut app, &vec![0.0; (SR as f32 * 1.3) as usize]);
+            assert_eq!(app.matching.att.phase, Phase::Running);
+            assert_eq!(app.matching.step, MatchStep::Listen);
+            let hz = midi_to_hz(app.matching.targets[0] as f32);
+            let listen_start = app.matching.step_t;
+            let sing_start = listen_start + MATCH_LISTEN_SECS;
+            let sing_end = sing_start + MATCH_SING_SECS;
+            // Deliver audio covering Listen, Sing, and 0.4 s past the Sing deadline.
+            let total_secs = MATCH_LISTEN_SECS + MATCH_SING_SECS + 0.4;
+            let total = (SR as f32 * total_secs) as usize;
+            let mut phase = 0.0f32;
+            let audio: Vec<f32> = (0..total)
+                .map(|i| {
+                    let t = listen_start + (i + 1) as f32 / SR as f32;
+                    let on_pitch = if sing_after_deadline {
+                        t >= sing_end + 0.02
+                    } else {
+                        t >= sing_start + 0.05 && t < sing_start + 0.9
+                    };
+                    if !on_pitch {
+                        return 0.0;
+                    }
+                    phase = (phase + hz / SR as f32).fract();
+                    0.25 * (std::f32::consts::TAU * phase).sin()
+                })
+                .collect();
+            for chunk in audio.chunks(batch) {
+                pump(&mut app, chunk);
+            }
+            app
+        };
+
+        // Case 1: singer hits early in Sing; outcome must match regardless of batching.
+        let hit_ref = run_round(170, false);
+        assert_eq!(hit_ref.matching.outcomes.len(), 1);
+        assert!(hit_ref.matching.outcomes[0].hit);
+        for batch in [511, 9_600] {
+            let app = run_round(batch, false);
+            assert_eq!(
+                app.matching.outcomes, hit_ref.matching.outcomes,
+                "hit batch {batch}"
+            );
+        }
+
+        // Case 2: singing only after the Sing deadline must stay a miss even in a 0.6 s batch.
+        let miss_ref = run_round(170, true);
+        assert_eq!(miss_ref.matching.outcomes.len(), 1);
+        assert!(!miss_ref.matching.outcomes[0].hit);
+        for batch in [511, 9_600] {
+            let app = run_round(batch, true);
+            assert_eq!(
+                app.matching.outcomes, miss_ref.matching.outcomes,
+                "miss batch {batch}"
+            );
+        }
+    }
+
+    #[test]
+    fn pitch_match_count_in_waits_for_pump_end_so_cue_tone_is_not_cut_short() {
+        const SR: usize = 16_000;
+        let mut app = app_with_user();
+        let input = QueuedInput::default();
+        app.input = Some(Box::new(input.clone()));
+        app.set_screen(Screen::Exercise(ExerciseKind::PitchMatch));
+        input.0.borrow_mut().extend(vec![0.0; SR / 5]);
+        app.pump_audio();
+        app.start_match();
+        // A 3 s stall during CountIn must start the cue tone at the end of the pump,
+        // not mid-batch where tone_until would immediately silence it.
+        input.0.borrow_mut().extend(vec![0.0; SR * 3]);
+        app.pump_audio();
+        assert_eq!(app.matching.step, MatchStep::Listen);
+        assert!(
+            app.tone_until.is_some_and(|u| u > app.now()),
+            "cue tone should still be scheduled after the pump: tone_until={:?}, now={}",
+            app.tone_until,
+            app.now()
+        );
+    }
+
+    #[test]
+    fn range_training_round_records_the_same_frames_however_audio_is_batched() {
+        const SR: usize = 16_000;
+        let run_round = |batch: usize| -> VocalForgeApp {
+            let mut app = app_with_user();
+            let input = QueuedInput::default();
+            app.input = Some(Box::new(input.clone()));
+            app.set_screen(Screen::Range);
+            let pump = |app: &mut VocalForgeApp, samples: &[f32]| {
+                input.0.borrow_mut().extend_from_slice(samples);
+                app.pump_audio();
+            };
+            pump(&mut app, &vec![0.0; SR / 5]);
+            app.start_range_training();
+            // Do not wait on a real audio output device opening in headless tests.
+            app.tone_pending = None;
+            assert_eq!(app.range_training.step, crate::ui_range::RangeStep::Cue);
+            let session = app.range_training.session.unwrap();
+            let cue_start = app.range_training.step_t;
+            let sing_start = cue_start + crate::ui_range::CUE_SECS + crate::ui_range::CUE_TAIL_SECS;
+            let sing_secs = session.exercise.contour.secs + crate::range::LAG_SECS;
+            let total_secs =
+                crate::ui_range::CUE_SECS + crate::ui_range::CUE_TAIL_SECS + sing_secs + 0.4;
+            let total = (SR as f32 * total_secs) as usize;
+            let mut phase = 0.0f32;
+            let audio: Vec<f32> = (0..total)
+                .map(|i| {
+                    let t = cue_start + (i + 1) as f32 / SR as f32;
+                    let rel = t - sing_start;
+                    let (hz, amp) = if rel >= 0.0 && rel <= session.exercise.contour.secs {
+                        let frac = (rel / session.exercise.contour.secs).clamp(0.0, 1.0);
+                        (midi_to_hz(session.target_at(frac)), 0.25)
+                    } else {
+                        // Loud off-pitch audio after the round must not leak into the round.
+                        (midi_to_hz(80.0), 0.35)
+                    };
+                    phase = (phase + hz / SR as f32).fract();
+                    amp * (std::f32::consts::TAU * phase).sin()
+                })
+                .collect();
+            for chunk in audio.chunks(batch) {
+                pump(&mut app, chunk);
+            }
+            app
+        };
+
+        let reference = run_round(170);
+        assert_eq!(reference.range_training.rounds.len(), 1);
+        assert_eq!(
+            reference.range_training.step,
+            crate::ui_range::RangeStep::Rest
+        );
+        assert!(!reference.range_training.frames.is_empty());
+        for batch in [511, 9_600] {
+            let app = run_round(batch);
+            assert_eq!(
+                app.range_training.rounds.len(),
+                1,
+                "range round count, batch {batch}"
+            );
+            assert_eq!(
+                app.range_training.frames, reference.range_training.frames,
+                "range recorded frames, batch {batch}"
+            );
+            assert_eq!(
+                app.range_training.rounds[0].clean, reference.range_training.rounds[0].clean,
+                "range clean, batch {batch}"
+            );
+            assert_eq!(
+                app.range_training.touched, reference.range_training.touched,
+                "range touched, batch {batch}"
+            );
+            assert_eq!(
+                app.range_training.good, reference.range_training.good,
+                "range good, batch {batch}"
+            );
         }
     }
 
