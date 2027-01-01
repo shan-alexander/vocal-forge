@@ -146,6 +146,23 @@ impl Tracker {
         self.window.clear();
     }
 
+    /// Account for samples the input dropped just before the next push.
+    /// The input queue drops its oldest samples, so the loss precedes everything
+    /// drained with it. Any partial hop left from before the gap is discarded
+    /// too, with its time kept, so no frame joins audio across the discontinuity.
+    pub(crate) fn skip_lost(&mut self, lost: u64) {
+        if lost == 0 {
+            return;
+        }
+        self.consumed = self
+            .consumed
+            .saturating_add(lost)
+            .saturating_add(self.pending.len() as u64);
+        self.pending.clear();
+        self.window.clear();
+        self.raw.clear();
+    }
+
     /// Feed samples; returns the frames completed by them.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Frame> {
         self.pending.extend_from_slice(samples);

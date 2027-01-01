@@ -240,6 +240,8 @@ pub struct VocalForgeApp {
     pub(crate) input_pending: Option<PendingMic>,
     pub(crate) input_message: Option<String>,
     pub(crate) scratch: Vec<f32>,
+    /// Dropped input samples already accounted for by the audio clock.
+    input_dropped: u64,
     pub(crate) stall_notice: bool,
     pub(crate) tracker: Option<Tracker>,
     pub(crate) trace: Vec<Frame>,
@@ -412,6 +414,7 @@ impl VocalForgeApp {
             input_pending: None,
             input_message: None,
             scratch: Vec::new(),
+            input_dropped: 0,
             stall_notice: false,
             tracker: None,
             trace: Vec::new(),
@@ -634,6 +637,7 @@ impl VocalForgeApp {
 
     fn reset_tracking(&mut self) {
         self.tracker = None;
+        self.input_dropped = 0;
         self.trace.clear();
         self.latest = None;
         self.cancel_attempts();
@@ -738,6 +742,9 @@ impl VocalForgeApp {
         self.scratch.clear();
         input.drain_into(&mut self.scratch);
         let sr = input.sample_rate();
+        let dropped = input.dropped_samples();
+        let lost = dropped.saturating_sub(self.input_dropped);
+        self.input_dropped = dropped;
         if self
             .tracker
             .as_ref()
@@ -752,7 +759,9 @@ impl VocalForgeApp {
             t.set_range_mode(range_mode);
         }
         let samples = std::mem::take(&mut self.scratch);
-        let frames = self.tracker.as_mut().expect("set above").push(&samples);
+        let tracker = self.tracker.as_mut().expect("set above");
+        tracker.skip_lost(lost);
+        let frames = tracker.push(&samples);
         self.scratch = samples;
         // Timed attempts start and stop on the audio clock. Advance them after
         // each frame so a slow UI frame neither drops the beginning of an attempt
@@ -2927,5 +2936,118 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[derive(Clone)]
+    struct RingInput {
+        ring: std::rc::Rc<crate::ring::Ring>,
+        rate: u32,
+    }
+
+    impl InputSource for RingInput {
+        fn drain_into(&self, out: &mut Vec<f32>) {
+            self.ring.drain_into(out);
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn label(&self) -> String {
+            "ring test input".into()
+        }
+        fn dropped_samples(&self) -> u64 {
+            self.ring.overruns()
+        }
+    }
+
+    fn ring_input(rate: u32, capacity: usize) -> RingInput {
+        RingInput {
+            ring: std::rc::Rc::new(crate::ring::Ring::new(capacity)),
+            rate,
+        }
+    }
+
+    fn assert_clock(app: &VocalForgeApp, total: usize, rate: u32) {
+        let hop = app.tracker.as_ref().unwrap().hop_secs();
+        let expected = total as f32 / rate as f32;
+        assert!(
+            app.now() <= expected && expected - app.now() < hop + 0.0001,
+            "clock {} should be within one hop before {expected}",
+            app.now()
+        );
+    }
+
+    #[test]
+    fn input_overruns_keep_the_audio_clock_and_end_timed_exercises() {
+        const SR: u32 = 16_000;
+        // 3 s queue: the tracker also skips most of the remaining backlog.
+        // 0.75 s queue: all remaining audio is analysed, as at 768 kHz.
+        for capacity in [SR as usize * 3, SR as usize * 3 / 4] {
+            let mut app = app_with_user();
+            let input = ring_input(SR, capacity);
+            app.input = Some(Box::new(input.clone()));
+            app.set_screen(Screen::Exercise(ExerciseKind::Humming));
+            let mut total = 0;
+            let mut pump = |app: &mut VocalForgeApp, n: usize| {
+                input.ring.push(std::iter::repeat_n(0.0, n));
+                total += n;
+                app.pump_audio();
+                assert_clock(app, total, SR);
+            };
+            pump(&mut app, 3_207);
+            app.hum.secs = 3.0;
+            app.start_hum();
+
+            // A UI stall overflows the microphone queue during the attempt.
+            pump(&mut app, SR as usize * 6 + 13);
+            assert!(input.ring.overruns() > 0);
+            assert_eq!(app.hum.att.phase, Phase::Done, "capacity {capacity}");
+
+            // Previous losses are counted only once; a later loss counts again.
+            pump(&mut app, SR as usize / 2);
+            pump(&mut app, SR as usize * 4 + 7);
+            pump(&mut app, SR as usize / 2);
+
+            // A new input starts its own clock and its own drop counter.
+            app.reset_tracking();
+            let fresh = ring_input(SR, SR as usize);
+            app.input = Some(Box::new(fresh.clone()));
+            fresh.ring.push(std::iter::repeat_n(0.0, 850));
+            app.pump_audio();
+            assert_clock(&app, 850, SR);
+            fresh.ring.push(std::iter::repeat_n(0.0, SR as usize / 2));
+            app.pump_audio();
+            assert_clock(&app, 850 + SR as usize / 2, SR);
+            fresh.ring.push(std::iter::repeat_n(0.0, SR as usize + 100));
+            app.pump_audio();
+            assert_clock(&app, 850 + SR as usize / 2 + SR as usize + 100, SR);
+        }
+    }
+
+    #[test]
+    fn input_overruns_do_not_join_audio_from_either_side_of_the_gap() {
+        for rate in [16_000u32, 96_000] {
+            let mut app = app_with_user();
+            let input = ring_input(rate, rate as usize / 4);
+            app.input = Some(Box::new(input.clone()));
+            input.ring.push(
+                (0..rate as usize / 5 + 3)
+                    .map(|i| 0.3 * (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin()),
+            );
+            app.pump_audio();
+            assert!(app.latest.unwrap().hz.is_some(), "rate {rate}");
+
+            // Only silence remains after the overrun; it must not be analysed
+            // together with the tone heard before the gap.
+            let before = app.trace.len();
+            input.ring.push(std::iter::repeat_n(0.0, rate as usize));
+            app.pump_audio();
+            let after = &app.trace[before..];
+            assert!(!after.is_empty());
+            assert!(
+                after.iter().all(|f| f.hz.is_none() && f.db <= -99.0),
+                "rate {rate}: {:?}",
+                &after[..after.len().min(5)]
+            );
+        }
     }
 }
